@@ -458,6 +458,7 @@ void Ui::pollAsync() {
 
         case kTaskQrCheck:
             qr_state_ = async_.qr_state;
+            if (qr_state_ >= 2) qr_sig_.clear();
             if (qr_state_ == 0 && !async_.error.empty()) setStatus(async_.error);
             if (qr_state_ == 2) {
                 api_.saveSession("sdmc:/switch/qqmusic/cookies.txt");
@@ -466,6 +467,8 @@ void Ui::pollAsync() {
                 nav_cursor_ = 0;
                 nav_focus_ = true;
                 recommend_loaded_ = false;
+            } else if (qr_state_ == 4) {
+                setStatus(async_.error + "，按 Y 刷新");
             } else if (qr_state_ == 3) {
                 setStatus("二维码已过期，按 Y 刷新");
             } else if (qr_state_ == 1) {
@@ -1471,6 +1474,9 @@ void Ui::drawLogin() {
         state_col = kAccent;
     } else if (qr_state_ == 3) {
         state_txt = "二维码已过期";
+        state_col = kWarn;
+    } else if (qr_state_ == 4) {
+        state_txt = "授权未完成，请按 Y 重新扫码";
         state_col = kWarn;
     }
     fillRoundRect(tx, 190, 640, 88, 14, kPanel);

@@ -3,6 +3,8 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <cstdlib>
 
 #include <curl/curl.h>
 #include <sys/stat.h>
@@ -33,7 +35,7 @@ void configureTls(CURL *curl) {
 
 } // namespace
 
-HttpClient::HttpClient() {
+HttpClient::HttpClient(CookieMode mode) : mode_(mode) {
     curl_ = curl_easy_init();
 }
 
@@ -93,7 +95,7 @@ void HttpClient::onHeaderLine(const std::string &line) {
         last_location_ = trim(line.substr(9));
         return;
     }
-    if (l.rfind("set-cookie:", 0) != 0) return;
+    if (browserCookies() || l.rfind("set-cookie:", 0) != 0) return;
 
     std::string value = line.substr(11);
     while (!value.empty() && (value[0] == ' ' || value[0] == '\t')) value.erase(value.begin());
@@ -125,6 +127,43 @@ void HttpClient::setCookie(const std::string &name, const std::string &value) {
     } else {
         cookies_[name] = value;
     }
+}
+
+void HttpClient::clearCookies() {
+    cookies_.clear();
+    last_location_.clear();
+    if (browserCookies() && curl_) curl_easy_setopt(curl_, CURLOPT_COOKIELIST, "ALL");
+}
+
+// curl sends the cookies. Read only the cookie needed by the current HTTPS
+// endpoint, respecting the domain/path and expiry in curl's Netscape record.
+std::string HttpClient::browserCookie(const std::string &name, const std::string &host,
+                                      const std::string &path) const {
+    curl_slist *list = nullptr;
+    if (!browserCookies() || !curl_ ||
+        curl_easy_getinfo(curl_, CURLINFO_COOKIELIST, &list) != CURLE_OK) return {};
+    std::string value;
+    size_t bestPath = 0, bestDomain = 0;
+    for (auto *it = list; it; it = it->next) {
+        auto f = split(it->data, '\t');
+        if (f.size() != 7 || f[5] != name || f[6].empty()) continue;
+        std::string domain = lowerCopy(f[0]);
+        if (startsWith(domain, "#httponly_")) domain.erase(0, 10);
+        if (startsWith(domain, ".")) domain.erase(0, 1);
+        if (domain.empty() || (host != domain &&
+            (f[1] != "TRUE" || !endsWith(host, "." + domain)))) continue;
+        const std::string &scope = f[2];
+        if (scope.empty() || !startsWith(path, scope) ||
+            (scope.size() < path.size() && scope.back() != '/' && path[scope.size()] != '/')) continue;
+        const auto expires = std::atoll(f[4].c_str());
+        if (expires && expires <= std::time(nullptr)) continue;
+        if (scope.size() < bestPath || (scope.size() == bestPath && domain.size() < bestDomain)) continue;
+        bestPath = scope.size();
+        bestDomain = domain.size();
+        value = f[6];
+    }
+    curl_slist_free_all(list);
+    return value;
 }
 
 void HttpClient::dropCookie(const std::string &name) {
@@ -192,9 +231,18 @@ static HttpResult perform(CURL *curl, const std::string &url,
                           const std::string &payload, const std::string &content_type,
                           const std::string &referer, HttpClient *self, bool follow) {
     HttpResult result;
+    if (!curl) {
+        result.error = "curl initialization failed";
+        return result;
+    }
     if (self) self->last_location_.clear();
 
     curl_easy_reset(curl);
+    // easy_reset retains the in-memory cookie jar. Never persist QQ login cookies.
+    if (self->browserCookies()) {
+        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+        follow = false;
+    }
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow ? 1L : 0L);
@@ -213,7 +261,7 @@ static HttpResult perform(CURL *curl, const std::string &url,
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, self);
 
     curl_slist *hdrs = nullptr;
-    std::string ck = cookieHeaderOf(cookies);
+    std::string ck = self->browserCookies() ? "" : cookieHeaderOf(cookies);
     if (!ck.empty()) hdrs = curl_slist_append(hdrs, ("Cookie: " + ck).c_str());
     if (post) {
         hdrs = curl_slist_append(hdrs, "Expect:");

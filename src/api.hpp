@@ -66,7 +66,7 @@ public:
     // 生成二维码：返回二维码图片(png)原始字节 + 内部 qrsig
     bool qrCreate(std::vector<unsigned char> &png, std::string &qrsig,
                   std::string *err = nullptr);
-    // 轮询：0 等待扫码｜1 已扫待确认｜2 登录成功｜3 二维码过期
+    // 轮询：0 等待扫码｜1 已扫待确认｜2 登录成功｜3 二维码过期｜4 授权失败，需重新扫码
     // err 非空表示这一轮登录链路出错（会显示在界面上）
     int qrCheck(const std::string &qrsig, std::string *err = nullptr);
 
@@ -110,12 +110,12 @@ private:
     std::string requestUrl() const { return "https://u.y.qq.com/cgi-bin/musicu.fcg"; }
 
     HttpClient &http_;
+    HttpClient login_{HttpClient::CookieMode::Browser};
     std::string uin_;
     std::string nickname_;
     std::string g_tk_;
     long long musicid_ = 0;
     std::string musickey_;
-    std::string p_skey_;
 };
 
 // LRC 解析："[mm:ss.xx]歌词"

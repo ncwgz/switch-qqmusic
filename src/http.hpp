@@ -21,7 +21,11 @@ struct HttpResult {
 
 class HttpClient {
 public:
-    HttpClient();
+    enum class CookieMode { Manual, Browser };
+    explicit HttpClient(CookieMode mode = CookieMode::Manual);
+    bool browserCookies() const { return mode_ == CookieMode::Browser; }
+    std::string browserCookie(const std::string &name, const std::string &host,
+                              const std::string &path) const;
     ~HttpClient();
 
     HttpClient(const HttpClient &) = delete;
@@ -50,7 +54,7 @@ public:
     // Cookie 罐
     std::string cookie(const std::string &name) const;
     void setCookie(const std::string &name, const std::string &value);
-    void clearCookies() { cookies_.clear(); }
+    void clearCookies();
     void dropCookie(const std::string &name);
     std::string cookieHeader() const;
     const std::map<std::string, std::string> &cookies() const { return cookies_; }
@@ -62,6 +66,7 @@ private:
     void prepare(const std::string &url, const std::string &referer);
     void onHeaderLine(const std::string &line);
 
+    CookieMode mode_;
     CURL *curl_ = nullptr;
     long content_length_ = 0;   // 最近一次响应头里的 Content-Length
     std::map<std::string, std::string> cookies_;
