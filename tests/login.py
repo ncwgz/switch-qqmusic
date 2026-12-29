@@ -98,18 +98,49 @@ class Fixture(BaseHTTPRequestHandler):
                 return self.respond(200, '{"req_1":{"code":0,"data":{"body":{"song":{"list":[]}}}}}')
             if method == 'GetPlaylistByUin':
                 return self.respond(200, json.dumps({'req_1': {'code': 0, 'data': {'v_playlist': [
-                    {'tid': 100+i, 'title': 'test_playlist', 'songNum': 2} for i in range(9)]}}}))
+                    {'tid': str(100+i), 'dirId': 10+i, 'title': 'test_playlist', 'songNum': 2} for i in range(9)]}}}))
+            if method == 'GetRecommendFeed':
+                assert request['module'] == 'music.playlist.PlaylistSquare'
+                assert request['param'] == {'From': 0, 'Size': 25}
+                basic = dict(id=12345678901, title='test_public', creator=dict(nick='test_creator'),
+                             cover=dict(default_url='https://example.invalid/p'), song_cnt=1)
+                items = [{'Ad': {}}, {'Playlist': {'basic': basic}}]
+                return self.respond(200, json.dumps({'req_1': {'code': 0, 'data': {'List': items}}}))
             if method == 'CgiGetDiss':
-                if request['param']['disstid'] == 0:
-                    assert request['param']['dirid'] == 201 and request['param']['enc_host_uin'] == 'test_owner'
-                return self.respond(200, '{"req_1":{"code":0,"data":{"songlist":[]}}}')
+                param = request['param']
+                tid = param['disstid']
+                assert type(tid) is int and param['orderlist'] is True
+                assert param['song_num'] == 100 and param['userinfo'] and param['tag']
+                data = {'songlist': []}
+                if tid == 0:
+                    assert param['dirid'] in (201, 11, 12) and param['enc_host_uin'] == 'test_owner'
+                    if param['dirid'] == 11:
+                        assert param['onlysonglist'] is True
+                        data = {'songlist': [{'mid': 'test_first'}, {'songInfo': {'songMid': 'test_second'}}]}
+                elif tid == 100:
+                    assert param['dirid'] == 0 and param['song_begin'] in (0, 1)
+                    second = param['song_begin'] == 1
+                    data = {'songlist': [{'track': {'mid': 'test_two'}} if second else {'mid': 'test_one'}],
+                            'total_song_num': 2, 'hasmore': int(not second)}
+                elif tid == 103:
+                    data = {'code': 40000, 'songlist': []}
+                elif tid == 104:
+                    data = {'songlist': [{'no_mid': 1}]}
+                elif tid == 105:
+                    data = {'songlist': [{'mid': 'repeat'}], 'hasmore': 1}
+                elif tid == 12345678901:
+                    data = {'songList': [{'songmid': 'test_song', 'songname': 'test_title'}]}
+                else:
+                    assert tid in (101, 102)
+                return self.respond(200, json.dumps({'req_1': {'code': 0, 'data': data}}))
             if method == 'get_recommend_feed':
                 assert request['param'] == dict(direction=0, page=1, s_num=0, v_cache=[])
                 if not self.server.feed:
                     self.server.feed = True
                     return self.respond(200, '{"req_2":{"code":40000,"msg":"test_private_message"}}')
                 song = {'mid': 'test_track', 'interval': 2, 'file': {'media_mid': 'test_media'}}
-                shelf = {'v_niche': [{'v_card': [{'track': song}]}]}
+                shelf = {'v_niche': [{'v_card': [{'track': song},
+                        {'playlist': {'basic': {'id': 501, 'title': 'test_card'}}}]}]}
                 return self.respond(200, json.dumps({'req_2': {'code': 0, 'data': {'v_shelf': [shelf]}}}))
             assert method == 'CgiGetVkey' and request['param']['filename']
             track = request['param']['songmid'][0]
@@ -181,7 +212,7 @@ def run():
                 for marker in ('vkey http=200 curl=0', 'vkey http=503', 'body=markup', 'req_1=missing',
                                'req_1=invalid', 'top=2001', 'item=104003', 'purl=empty', 'purl=relative',
                                'v_playlist=array count=9', 'playlist_songs received=0', 'req_2=40000',
-                               'recommend shelves=1 parsed=1', 'primary_http=404 retry=alternate', 'search received=0'):
+                               'recommend_playlists array=1 received=2 parsed=1', 'recommend shelves=1 parsed=1', 'primary_http=404 retry=alternate', 'search received=0'):
                     assert marker in trace, marker
                 print('Verbose log tests passed')
                 assert b'test_key' not in (work / 'saved.txt').read_bytes()

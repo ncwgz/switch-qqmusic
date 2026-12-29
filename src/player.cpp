@@ -209,6 +209,8 @@ void Player::tick() {
 void Player::threadEntry(void *arg) {
     auto *job = static_cast<ThreadJob *>(arg);
     job->self->threadMain(job->url, job->is_file, job->song, job->alternate);
+    // Publish completion after the stream cache has been finalized.
+    if (job->self->state() == PlayState::Finished) job->self->finished_ = true;
     delete job;
 }
 
@@ -443,9 +445,12 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, bool is_stream, Strea
     }
 
     if (!cancel_.load() && state_.load() != PlayState::Error) {
+        if (!started) {
+            fail("没有可播放的音频");
+            return;
+        }
         pos_ms_ = dur_ms_.load();
         state_ = PlayState::Finished;
-        finished_ = true;
         logf("[player] finished");
     }
 }

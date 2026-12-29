@@ -253,13 +253,141 @@ class SwitchTest:
         assert self.call("_ZN3qqm10QQMusicApi11myPlaylists", self.api, vector, self.string())
         return (self.qword(vector+8) - self.qword(vector)) // 136
 
+    def check_playlists(self):
+        self.response = {"req_1": {"code": 0, "data": {"List": [{"Playlist": {
+            "basic": {"id": 12345678901, "title": "Test", "song_cnt": 2}}}]}}}
+        items, error = self.alloc(24), self.string()
+        assert self.call("_ZN3qqm10QQMusicApi20recommendedPlaylists", self.api, items, error)
+        assert self.qword(items+8) - self.qword(items) == 136
+        assert self.request["req_1"]["param"] == {"From": 0, "Size": 25}
+        self.response = {"req_1": {"code": 0, "data": {"songlist": [
+            {"mid": "first"}, {"songInfo": {"songMid": "second"}}], "total_song_num": 2}}}
+        songs = self.alloc(24)
+        assert self.call("_ZN3qqm10QQMusicApi13playlistSongs", self.api, self.qword(items), songs, error)
+        assert self.request["req_1"]["param"]["disstid"] == 12345678901
+        assert self.qword(songs+8) - self.qword(songs) == 2*216
+        assert self.read_string(self.qword(songs)+216) == "second"
+        print("PASS: recommended playlist card -> numeric ID -> 2 songs, including nested songInfo")
+
+    def check_ui(self):
+        # Offsets from ui.cpp DWARF, libnx PadState and SwkbdArgCommon.
+        ui = self.alloc(4096)
+        self.hook("svcGetSystemTick", lambda: 123456789)
+        self.hook("_ZN3qqm10nowSeconds", lambda: 0)
+        self.call("_ZN3qqm2UiC1", ui)
+        assert self.call("_ZN3qqm6Player4init", ui+1032, 0) == 1
+        self.hook("_ZN3qqm10QQMusicApi5lyric", lambda: 0)
+        pixels = set()
+
+        def rect():
+            x, y, w, h = struct.unpack("<iiii", self.cpu.mem_read(self.x(1), 16))
+            if self.ink == 12:
+                pixels.update((a, b) for a in range(x, x+w) for b in range(y, y+h))
+            return 0
+
+        def color():
+            self.ink = self.x(1) & 0xff
+            return 0
+
+        self.hook("SDL_SetRenderDrawColor", color)
+        self.hook("SDL_RenderFillRect", rect)
+        self.call("_ZN3qqm2Ui13drawPlayGlyph", ui, 100, 100, 0)
+        assert pixels == {(x, 200-y) for x, y in pixels}
+        widths = [sum(a == x for a, b in pixels) for x in range(94, 111)]
+        assert widths[0] == 21 and widths[-1] == 1 and widths == sorted(widths, reverse=True)
+        pixels.clear()
+        self.call("_ZN3qqm2Ui13drawPlayGlyph", ui, 100, 100, 1)
+        assert (95, 100) in pixels and (104, 100) in pixels and (100, 100) not in pixels
+        print("PASS: SDL rectangles form a symmetric right-pointing play triangle and separate pause bars")
+
+        def pad():
+            self.qword(self.x(0)+16, self.buttons)
+            self.qword(self.x(0)+24, 0)
+            return 0
+
+        def press(button):
+            self.buttons = button
+            self.call("_ZN3qqm2Ui11handleInput", ui)
+
+        query = "中文 テスト 한글 ABC"
+
+        def keyboard():
+            config = self.x(0)
+            assert self.qword(config) & 0xffffffff == 8  # SwkbdType_All
+            assert self.cpu.mem_read(config+26, 1) == b"\1"
+            self.cpu.mem_write(self.x(1), query.encode() + b"\0")
+            return 0
+
+        self.hook("padUpdate", pad)
+        for name in ("swkbdCreate", "swkbdConfigSetInitialText", "swkbdClose"):
+            self.hook(name, lambda: 0)
+        self.hook("swkbdShow", keyboard)
+        poll = "_ZN3qqm2Ui9pollAsync"
+        self.response = {"req_1": {"code": 0, "data": {"List": [{"Playlist": {
+            "basic": {"id": 12345678901+i, "title": "Test", "song_cnt": 1}}} for i in range(6)]}}}
+        press(8)  # refresh home
+        self.call(poll, ui)
+        press(1 << 14)  # enter grid
+        press(1 << 15)  # second row
+        self.response = {"req_1": {"code": 0, "data": {"songlist": [{"mid": "first"}]}}}
+        press(1)
+        assert self.request["req_1"]["param"]["disstid"] == 12345678906
+        self.call(poll, ui)
+        assert self.qword(ui+608) & 0xffffffff == 4
+        press(2)  # B
+        assert self.qword(ui+608) & 0xffffffff == 0
+        print("PASS: Y refresh -> second row -> A opens playlist -> B returns to home")
+        self.cpu.mem_write(ui+608, struct.pack("<I", 1))  # Search
+        self.cpu.mem_write(ui+620, b"\0")
+        tracks = [{"mid": f"song{i}", "name": "Test"} for i in range(3)]
+        self.response = {"req_1": {"code": 0, "data": {"body": {"song": {"list": tracks}}}}}
+        press(1)
+        assert self.request["req_1"]["param"]["query"] == query
+        update = "_ZN3qqm2Ui11updateQueue"
+        self.call(poll, ui)
+        assert self.qword(ui+608) & 0xffffffff == 2
+        print("PASS: SwkbdType_All, dictionary enabled, mixed-language UTF-8 search through the mocked applet")
+        press(1 << 15)  # Down
+        press(1)        # A
+        assert self.qword(ui+608) & 0xffffffff == 5
+        assert self.qword(ui+280) - self.qword(ui+272) == 3*216
+        self.response = {"req_1": {"code": 0, "data": {"sip": ["https://one.invalid/"],
+                         "midurlinfo": [{"result": 0, "purl": "fixture.mp3"}]}}}
+
+        def play(index):
+            self.call(update, ui)
+            assert self.request["req_1"]["param"]["songmid"] == [f"song{index}"], self.request
+            self.pcm.clear()
+            self.call(poll, ui)
+            assert 95000 < len(self.pcm)//4 < 100000
+            assert self.cpu.mem_read(ui+1032+725, 1) == b"\1"
+            self.call(poll, ui)  # lyrics
+
+        play(1)
+        play(2)
+        play(0)
+        press(8)  # shuffle
+        assert self.qword(ui+352) & 0xffffffff == 1
+        press(8)  # repeat one
+        play(0)
+        press(1 << 14)
+        play(1)
+        press(1 << 12)
+        play(0)
+        press(8)  # back to list loop
+        press(2)  # return to results, continue in background
+        play(1)
+        assert self.qword(ui+608) & 0xffffffff == 2
+        print("PASS: continued playing without leaving search results")
+        print("PASS: select second search result -> next -> wrap -> Y modes -> repeat -> manual next/previous")
+
     def run(self):
         count = self.playlists([{"tid": i+100, "title": "Test"} for i in range(9)])
         print("Playlists (9 synthetic items plus local favorites):", count)
         assert count == (10 if self.qr4 else 1)
         self.response = {"code": 0, "req_2": {"code": 40000}}
         error = self.string()
-        assert not self.call("_ZN3qqm10QQMusicApi14dailyRecommend", self.api, self.alloc(24), error)
+        assert not self.call("_ZN3qqm10QQMusicApi14dailyRecommend", self.api, self.alloc(24), error, 0)
         print("Recommendation 40000:", self.read_string(error))
         if self.qr4:
             assert self.request["req_2"]["method"] == "get_recommend_feed"
@@ -267,7 +395,7 @@ class SwitchTest:
             shelf = {"v_niche": [{"v_card": [{"track": {"mid": "track", "interval": 2}}]}]}
             self.response = {"code": 0, "req_2": {"code": 0, "data": {"v_shelf": [shelf]}}}
             vec = self.alloc(24)
-            assert self.call("_ZN3qqm10QQMusicApi14dailyRecommend", self.api, vec, error)
+            assert self.call("_ZN3qqm10QQMusicApi14dailyRecommend", self.api, vec, error, 0)
             assert self.qword(vec+8) - self.qword(vec) == 216
             print("Synthetic recommendation parsed: 1")
         song = self.alloc(216)
@@ -311,6 +439,9 @@ class SwitchTest:
         crossings = sum(a <= 0 < b for a,b in zip(pcm, pcm[1:]))
         assert 860 < crossings < 940, crossings
         print("PASS: NRO produced stereo PCM and reached Finished.")
+        if any("recommendedPlaylists" in name for name in self.symbols):
+            self.check_playlists()
+            self.check_ui()
 
 
 if __name__ == "__main__":

@@ -475,15 +475,17 @@ Song QQMusicApi::parseSong(const std::string &frag) {
     JsonView j(frag);
     s.mid = j.str("mid");
     if (s.mid.empty()) s.mid = j.str("songmid");
+    if (s.mid.empty()) s.mid = j.str("songMid");
     s.media_mid = j.str("file/media_mid");
     if (s.media_mid.empty()) s.media_mid = j.str("file/0/media_mid");
     if (s.media_mid.empty()) s.media_mid = j.str("media_mid");
     if (s.media_mid.empty()) s.media_mid = s.mid;
     s.name = j.str("name");
     if (s.name.empty()) s.name = j.str("title");
+    if (s.name.empty()) s.name = j.str("songname", j.str("songName"));
     s.singer = joinSinger(j);
-    s.album = j.str("album/name");
-    s.album_mid = j.str("album/mid");
+    s.album = j.str("album/name", j.str("albumname"));
+    s.album_mid = j.str("album/mid", j.str("albummid"));
     s.duration_ms = numOrZero(j, "interval") * 1000;
     if (s.duration_ms == 0) s.duration_ms = numOrZero(j, "duration") * 1000;
     s.file_size = numOrZero(j, "file/size_128mp3");
@@ -550,6 +552,48 @@ bool QQMusicApi::search(const std::string &keyword, int page, int page_size, std
 // 我的歌单（需要登录）
 // ---------------------------------------------------------------------------
 
+static bool validPlaylistId(const std::string &id) {
+    return !id.empty() && id.front() != '0' && id.size() <= 19 &&
+           id.find_first_not_of("0123456789") == std::string::npos;
+}
+
+static Playlist parsePlaylist(const std::string &item) {
+    JsonView p(item);
+    Playlist pl;
+    for (auto key : {"tid", "dissid", "disstid", "id", "pid"}) {
+        auto id = p.str(key);
+        if (validPlaylistId(id)) {
+            pl.dissid = id;
+            break;
+        }
+    }
+    for (auto key : {"title", "dissname", "name", "dirName"}) {
+        pl.name = p.str(key);
+        if (!pl.name.empty()) break;
+    }
+    for (auto key : {"cover/default_url", "picurl", "picUrl", "logo", "cover"}) {
+        auto url = p.str(key);
+        if (startsWith(url, "//")) url = "https:" + url;
+        if (startsWith(url, "http://") || startsWith(url, "https://")) {
+            pl.cover = url;
+            break;
+        }
+    }
+    pl.creator = p.str("creator/nick", p.str("nick"));
+    pl.song_count = p.num("songnum", p.num("songNum", p.num("song_cnt")));
+    return pl;
+}
+
+static bool checkPlaylistReply(const JsonView &root, std::string &error) {
+    for (auto key : {"code", "req_1/code", "req_1/data/code"}) {
+        auto code = statusField(root, key);
+        if (code == "0" || code == "missing") continue;
+        error = "歌单接口返回 code=" + code;
+        return false;
+    }
+    return true;
+}
+
 bool QQMusicApi::myPlaylists(std::vector<Playlist> &out, std::string &error) {
     out.clear();
     error.clear();
@@ -562,6 +606,7 @@ bool QQMusicApi::myPlaylists(std::vector<Playlist> &out, std::string &error) {
     // Favorites use directory 201. A user ID is not a playlist ID.
     Playlist liked;
     liked.dissid = "0";
+    liked.dirid = 201;
     liked.name = "我喜欢";
     liked.creator = "我";
     out.push_back(liked);
@@ -581,34 +626,21 @@ bool QQMusicApi::myPlaylists(std::vector<Playlist> &out, std::string &error) {
     std::vector<std::string> v;
     const bool found = root.array("req_1/data/v_playlist", v);
     verbosef("playlists v_playlist=%s count=%zu local_entries=1", found ? "array" : "missing", v.size());
-    if (found) {
-        for (auto &item : v) {
-            JsonView p(item);
-            Playlist pl;
-            for (auto key : {"tid", "dissid", "disstid", "id"}) {
-                const std::string id = p.str(key);
-                if (!id.empty() && id != "0" && id.find_first_not_of("0123456789") == std::string::npos) {
-                    pl.dissid = id;
-                    break;
-                }
-            }
-            for (auto key : {"title", "dissname", "name", "dirName"}) {
-                pl.name = p.str(key);
-                if (!pl.name.empty()) break;
-            }
-            for (auto key : {"picurl", "picUrl", "cover", "logo"}) {
-                pl.cover = p.str(key);
-                if (!pl.cover.empty()) break;
-            }
-            pl.creator = p.str("nick");
-            pl.song_count = p.num("songnum", p.num("songNum", p.num("song_cnt")));
-            if (p.num("dirid", p.num("dirId")) == 201) {
-                if (pl.dissid.empty()) pl.dissid = "0";
-                if (pl.name.empty()) pl.name = "我喜欢";
-                out.front() = pl;
-            } else if (!pl.dissid.empty() && !pl.name.empty()) {
-                out.push_back(pl);
-            }
+    if (!checkPlaylistReply(root, error)) return false;
+    if (!found) {
+        error = "未收到歌单列表";
+        return false;
+    }
+    for (auto &item : v) {
+        JsonView p(item);
+        Playlist pl = parsePlaylist(item);
+        pl.dirid = p.num("dirid", p.num("dirId"));
+        if (pl.dirid == 201) {
+            if (pl.dissid.empty()) pl.dissid = "0";
+            if (pl.name.empty()) pl.name = "我喜欢";
+            out.front() = pl;
+        } else if (!pl.dissid.empty() && !pl.name.empty()) {
+            out.push_back(pl);
         }
     }
     verbosef("playlists visible=%zu including_favorites=1", out.size());
@@ -616,51 +648,124 @@ bool QQMusicApi::myPlaylists(std::vector<Playlist> &out, std::string &error) {
     return true;
 }
 
-bool QQMusicApi::playlistSongs(const std::string &dissid, std::vector<Song> &out,
-                               std::string &error) {
+bool QQMusicApi::playlistSongs(const Playlist &pl, std::vector<Song> &out, std::string &error) {
     out.clear();
     error.clear();
-
-    std::string target;
-    if (dissid == "0") {
-        target = "\"disstid\":0,\"dirid\":201,\"orderlist\":true,";
-        const auto owner = http_.cookie("encryptUin");
-        if (!owner.empty()) target += "\"enc_host_uin\":" + jstr(owner) + ",";
-    } else {
-        target = "\"disstid\":" + jstr(dissid) + ",\"dirid\":0,";
-    }
-    std::string body = "{\"comm\":" + commObject(true) +
-                       ",\"req_1\":{\"module\":\"music.srfDissInfo.DissInfo\","
-                       "\"method\":\"CgiGetDiss\",\"param\":{" + target +
-                       "\"tag\":true,\"song_begin\":0,\"song_num\":100,\"userinfo\":true}}}";
-
-    HttpResult r = http_.postJson(requestUrl(), body, kReferer);
-    traceReply("playlist_songs", r, "req_1", loggedIn());
-    if (!r.success()) {
-        error = "网络错误";
+    if (!validPlaylistId(pl.dissid) && !(pl.dissid == "0" && pl.dirid == 201)) {
+        error = "歌单编号无效";
         return false;
     }
-    JsonView root(r.body);
-    std::vector<std::string> list;
-    if (!root.array("req_1/data/songlist", list)) {
-        verbosef("playlist_songs songlist=missing");
-        error = "歌单读取失败";
-        return false;
+    const auto owner = http_.cookie("encryptUin");
+    bool byDirectory = pl.dissid == "0";
+    bool retry = false;
+    size_t offset = 0;
+    int64_t total = -1;
+    std::vector<std::string> previousPage;
+    for (;;) {
+        // disstid is a JSON number. dirid is only meaningful for the owner's directory.
+        std::string target = "\"disstid\":" + (byDirectory ? std::string("0") : pl.dissid) +
+                             ",\"dirid\":" + std::to_string(byDirectory ? pl.dirid : 0);
+        if (byDirectory && !owner.empty()) target += ",\"enc_host_uin\":" + jstr(owner);
+        std::string body = "{\"comm\":" + commObject(true) +
+                           ",\"req_1\":{\"module\":\"music.srfDissInfo.DissInfo\","
+                           "\"method\":\"CgiGetDiss\",\"param\":{" + target +
+                           ",\"tag\":true,\"userinfo\":true,\"orderlist\":true,\"onlysonglist\":" +
+                           (retry ? "true" : "false") + ",\"song_begin\":" +
+                           std::to_string(offset) + ",\"song_num\":100}}}";
+        auto r = http_.postJson(requestUrl(), body, kReferer);
+        traceReply("playlist_songs", r, "req_1", loggedIn());
+        if (!r.success()) {
+            error = "歌单网络错误（" + std::to_string(r.status) + "）";
+            return false;
+        }
+        JsonView root(r.body);
+        if (!checkPlaylistReply(root, error)) return false;
+        const auto data = root.str("req_1/data");
+        JsonView page(data);
+        total = page.num("total_song_num", page.num("dirinfo/songnum", total));
+        std::vector<std::string> list;
+        bool found = page.array("songlist", list) || page.array("songList", list) ||
+                     page.array("songs", list) || page.array("songlist/list", list);
+        bool more = page.boolean("hasmore") || page.num("hasmore") > 0;
+        verbosef("playlist_songs received=%zu offset=%zu total=%lld expected=%d more=%d array=%d directory=%d retry=%d",
+                 list.size(), offset, (long long)total, pl.song_count, more, found, byDirectory, retry);
+        if (list.empty()) {
+            if (!retry && !offset && (pl.song_count > 0 || total != 0 || more || !found)) {
+                retry = true;
+                if (pl.dirid > 0 && !owner.empty()) byDirectory = true;
+                continue;
+            }
+            if (!found || more || total > (int64_t)offset || (!offset && pl.song_count > 0)) {
+                error = "歌单未返回曲目，请重试";
+                return false;
+            }
+            break;
+        }
+        if (offset && previousPage == list) {
+            error = "歌单分页重复，请重试";
+            return false;
+        }
+        auto before = out.size();
+        for (const auto &item : list) {
+            Song song = parseSong(item);
+            if (song.mid.empty()) {
+                JsonView row(item);
+                for (auto key : {"songInfo", "song_info", "track", "song", "musicData"}) {
+                    auto nested = row.str(key);
+                    if (nested.empty()) continue;
+                    song = parseSong(nested);
+                    if (!song.mid.empty()) break;
+                }
+            }
+            if (!song.mid.empty()) out.push_back(std::move(song));
+        }
+        verbosef("playlist_songs page_parsed=%zu accumulated=%zu", out.size() - before, out.size());
+        if (out.size() == before) {
+            error = "无法解析歌单曲目";
+            return false;
+        }
+        offset += list.size();
+        previousPage = std::move(list);
+        if (!more && (total < 0 || (int64_t)offset >= total)) break;
+        if (offset >= 10000) {
+            error = "歌单过大，已加载前 " + std::to_string(out.size()) + " 首";
+            break;
+        }
     }
-    for (auto &item : list) {
-        Song s = parseSong(item);
-        if (!s.mid.empty()) out.push_back(s);
-    }
-    verbosef("playlist_songs received=%zu parsed=%zu", list.size(), out.size());
     logf("[api] playlist -> %zu songs", out.size());
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// 每日推荐
-// ---------------------------------------------------------------------------
+bool QQMusicApi::recommendedPlaylists(std::vector<Playlist> &out, std::string &error) {
+    out.clear();
+    error.clear();
+    std::string body = "{\"comm\":" + commObject(true) +
+                       ",\"req_1\":{\"module\":\"music.playlist.PlaylistSquare\","
+                       "\"method\":\"GetRecommendFeed\",\"param\":{\"From\":0,\"Size\":25}}}";
+    auto r = http_.postJson(requestUrl(), body, kReferer);
+    traceReply("recommend_playlists", r, "req_1", loggedIn());
+    if (!r.success()) {
+        error = "推荐歌单网络错误";
+        return false;
+    }
+    JsonView root(r.body);
+    if (!checkPlaylistReply(root, error)) return false;
+    std::vector<std::string> items;
+    bool found = root.array("req_1/data/List", items) || root.array("req_1/data/list", items);
+    for (const auto &item : items) {
+        JsonView card(item);
+        auto basic = card.str("Playlist/basic", card.str("playlist/basic", item));
+        auto pl = parsePlaylist(basic);
+        if (!pl.dissid.empty() && !pl.name.empty()) out.push_back(std::move(pl));
+    }
+    verbosef("recommend_playlists array=%d received=%zu parsed=%zu", found, items.size(), out.size());
+    if (out.empty()) error = "未收到推荐歌单";
+    return !out.empty();
+}
 
-bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
+bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error,
+                                std::vector<Playlist> *playlists) {
+    if (playlists) playlists->clear();
     out.clear();
     error.clear();
 
@@ -699,6 +804,17 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
             cards.clear();
             if (!nv.array("v_card", cards)) continue;
             for (auto &card : cards) {
+                if (playlists) {
+                    JsonView row(card);
+                    for (auto key : {"Playlist/basic", "playlist/basic", "playlist", "dissInfo"}) {
+                        auto basic = row.str(key);
+                        if (basic.empty()) continue;
+                        auto pl = parsePlaylist(basic);
+                        if (pl.dissid.empty() || pl.name.empty()) continue;
+                        playlists->push_back(std::move(pl));
+                        break;
+                    }
+                }
                 Song sg = parseSong(card);
                 if (sg.mid.empty()) {
                     const JsonView view(card);
@@ -715,6 +831,11 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
                 out.push_back(sg);
             }
         }
+    }
+    if (playlists && !playlists->empty()) {
+        verbosef("recommend fallback_playlists=%zu", playlists->size());
+        out.clear();
+        return true;
     }
     if (out.empty()) error = "推荐列表中没有可显示的歌曲";
     verbosef("recommend shelves=%zu parsed=%zu", shelf.size(), out.size());

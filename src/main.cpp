@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
 
     romfsInit();
     logInit();
-    logf("===== QQ 音乐 for Switch 0.4.1-qr4 启动 =====");
+    logf("===== QQ 音乐 for Switch 0.4.1-qr5 启动 =====");
 
     plInitialize(PlServiceType_User);
     socketInitializeDefault();

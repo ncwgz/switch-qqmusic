@@ -13,6 +13,7 @@
 #include "cache.hpp"
 #include "cover.hpp"
 #include "player.hpp"
+#include "play_queue.hpp"
 
 namespace qqm {
 
@@ -118,6 +119,7 @@ private:
 
     // ---- 输入 / 异步 ----
     void handleInput();
+    void handleContentInput(u64 down, uint64_t now, bool go_up, bool go_dn, bool go_lt, bool go_rt);
     void pollAsync();
     void setStatus(const std::string &s, double seconds = 3.0);
     void launch(TaskKind kind, const std::string &param = "", const Song *song = nullptr);
@@ -127,7 +129,11 @@ private:
     void doSearch();
     void doLoadPlaylists();
     void doLoadPlaylistSongs(const Playlist &pl);
-    void doPlaySong(const Song &song);
+    void startQueue(const std::vector<Song> &songs, size_t index, bool offline = false);
+    void scheduleTrack();
+    void trackFailed(const std::string &error);
+    void updateQueue();
+    int recommendationCount() const { return (int)(rec_playlists_.size() + recommend_.size()); }
     void doOpenLogin();
     void doPollLogin();
     void doLoadLyric(const std::string &mid);
@@ -149,8 +155,18 @@ private:
     std::vector<Song> pl_songs_;
     int pl_song_cursor_ = 0;
     int pl_song_scroll_ = 0;
-    std::string pl_title_;
-    std::string pl_dissid_;
+    Playlist selected_playlist_;
+    Screen playlist_origin_ = Screen::Playlists;
+
+    PlayQueue queue_;
+    Screen player_origin_ = Screen::Home;
+    bool queue_active_ = false;
+    bool queue_pending_ = false;
+    bool queue_offline_ = false;
+    size_t queue_failures_ = 0;
+
+    std::vector<Playlist> rec_playlists_;
+    std::string rec_error_;
 
     std::vector<Song> recommend_;
     int rec_cursor_ = 0;
@@ -176,6 +192,7 @@ private:
     std::string status_;
     double status_until_ = 0.0;
     bool busy_ = false;
+    bool search_pending_ = false;
     TaskKind pending_kind_ = kTaskNone;
 
     HttpClient http_;

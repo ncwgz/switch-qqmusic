@@ -84,12 +84,26 @@ int main() {
             assert(api.search("test_private_search", 1, 40, songs, error));
             assert(api.myPlaylists(playlists, error) && playlists.size() == 10);
             assert(playlists[1].dissid == "100" && playlists[1].song_count == 2);
-            assert(api.playlistSongs(playlists[0].dissid, songs, error) && songs.empty());
-            assert(api.playlistSongs("test_playlist", songs, error) && songs.empty());
+            assert(api.playlistSongs(playlists[0], songs, error) && songs.empty());
+            assert(api.playlistSongs(playlists[1], songs, error) && songs.size() == 2);
+            assert(songs[0].mid == "test_one" && songs[1].mid == "test_two");
+            assert(api.playlistSongs(playlists[2], songs, error) && songs.size() == 2);
+            assert(!api.playlistSongs(playlists[3], songs, error) && !error.empty());
+            assert(!api.playlistSongs(playlists[4], songs, error) && error.find("40000") != std::string::npos);
+            assert(!api.playlistSongs(playlists[5], songs, error) && !error.empty());
+            assert(!api.playlistSongs(playlists[6], songs, error) && !error.empty());
+            assert(api.recommendedPlaylists(playlists, error) && playlists.size() == 1);
+            assert(playlists[0].dissid == "12345678901" && playlists[0].song_count == 1);
+            assert(playlists[0].creator == "test_creator" && playlists[0].cover == "https://example.invalid/p");
+            assert(api.playlistSongs(playlists[0], songs, error) && songs.size() == 1);
+            assert(songs[0].name == "test_title" && songs[0].mid == "test_song");
+            std::cout << "Playlist detail, pagination, directory retry, errors and recommended playlist tests passed\n";
             assert(!api.dailyRecommend(songs, error) && error.find("40000") != std::string::npos);
             assert(api.dailyRecommend(songs, error) && songs.size() == 1);
             assert(songs[0].media_mid == "test_media");
             assert(api.songUrl(songs[0], qqm::Quality::High).ok());
+            assert(api.dailyRecommend(songs, error, &playlists) && songs.empty());
+            assert(playlists.size() == 1 && playlists[0].dissid == "501");
             assert(qqm::setVerboseLog(false) && !qqm::verboseEnabled());
             qqm::verbosef("disabled_after");
         }

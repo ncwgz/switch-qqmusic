@@ -83,7 +83,7 @@ std::string sizeText(int64_t bytes) {
 // 生命周期
 // ---------------------------------------------------------------------------
 
-Ui::Ui() : api_(http_) {}
+Ui::Ui() : queue_((unsigned)svcGetSystemTick()), api_(http_) {}
 Ui::~Ui() { shutdown(); }
 
 bool Ui::init() {
@@ -360,8 +360,14 @@ void Ui::taskEntry(void *arg) {
     switch (kind) {
         case kTaskSearch: a.ok = self->api_.search(param, 1, 40, a.songs, a.error); break;
         case kTaskPlaylists: a.ok = self->api_.myPlaylists(a.playlists, a.error); break;
-        case kTaskPlaylistSongs: a.ok = self->api_.playlistSongs(param, a.songs, a.error); break;
-        case kTaskRecommend: a.ok = self->api_.dailyRecommend(a.songs, a.error); break;
+        case kTaskPlaylistSongs: a.ok = self->api_.playlistSongs(self->selected_playlist_, a.songs, a.error); break;
+        case kTaskRecommend:
+            a.ok = self->api_.recommendedPlaylists(a.playlists, a.error);
+            if (!a.ok) {
+                std::string fallbackError;
+                a.ok = self->api_.dailyRecommend(a.songs, fallbackError, &a.playlists);
+            }
+            break;
         case kTaskQrCreate: {
             std::vector<unsigned char> png;
             a.ok = self->api_.qrCreate(png, a.qr_sig, &a.error);
@@ -421,12 +427,12 @@ void Ui::pollAsync() {
 
         case kTaskPlaylistSongs:
             if (async_.ok) {
-                pl_songs_ = async_.songs;
+                pl_songs_ = std::move(async_.songs);
                 pl_song_cursor_ = 0;
                 pl_song_scroll_ = 0;
                 screen_ = Screen::PlaylistSongs;
                 nav_focus_ = false;
-                setStatus(pl_title_ + "：" + std::to_string(pl_songs_.size()) + " 首");
+                setStatus(!async_.error.empty() ? async_.error : selected_playlist_.name + "：" + std::to_string(pl_songs_.size()) + " 首");
             } else {
                 setStatus(async_.error.empty() ? "歌单读取失败" : async_.error);
             }
@@ -435,11 +441,14 @@ void Ui::pollAsync() {
         case kTaskRecommend:
             recommend_loaded_ = true;
             if (async_.ok) {
-                recommend_ = async_.songs;
+                rec_playlists_ = std::move(async_.playlists);
+                recommend_ = std::move(async_.songs);
+                rec_error_.clear();
                 rec_cursor_ = 0;
-                setStatus("每日推荐 " + std::to_string(recommend_.size()) + " 首");
+                if (rec_playlists_.empty()) setStatus("推荐歌单暂不可用，显示推荐单曲");
             } else {
-                setStatus(async_.error.empty() ? "推荐加载失败" : async_.error);
+                rec_error_ = async_.error.empty() ? "推荐加载失败" : async_.error;
+                setStatus(rec_error_);
             }
             break;
 
@@ -480,19 +489,17 @@ void Ui::pollAsync() {
             break;
 
         case kTaskLyric:
-            if (async_.ok) lyric_ = async_.lyric;
+            if (async_.ok && !queue_pending_) lyric_ = std::move(async_.lyric);
             break;
 
         case kTaskSongUrl:
+            if (queue_pending_) break; // another selection superseded this URL
             if (async_.ok && async_.url.ok()) {
-                lyric_mid_.clear();
-                lyric_ = LyricDoc();
                 player_.playUrl(async_.url, async_.url_song);
-                screen_ = Screen::NowPlaying;
+                queue_active_ = true;
                 doLoadLyric(async_.url_song.mid);
-                setStatus("正在缓冲…", 20.0);
             } else {
-                setStatus(async_.url.error.empty() ? "取播放地址失败" : async_.url.error, 5.0);
+                trackFailed(async_.url.error.empty() ? "取播放地址失败" : async_.url.error);
             }
             break;
 
@@ -509,7 +516,8 @@ void Ui::doSearch() {
         setStatus("关键词为空");
         return;
     }
-    launch(kTaskSearch, keyword_);
+    search_pending_ = busy_;
+    if (!busy_) launch(kTaskSearch, keyword_);
 }
 
 void Ui::doLoadPlaylists() {
@@ -522,26 +530,75 @@ void Ui::doLoadPlaylists() {
 }
 
 void Ui::doLoadPlaylistSongs(const Playlist &pl) {
-    pl_title_ = pl.name;
-    pl_dissid_ = pl.dissid;
-    launch(kTaskPlaylistSongs, pl.dissid);
-}
-
-void Ui::doPlaySong(const Song &song) {
-    if (song.mid.empty()) return;
-
-    std::string path, ext;
-    if (cacheFindAudio(song.mid, path, ext)) {
-        lyric_mid_.clear();
-        lyric_ = LyricDoc();
-        player_.playFile(path, song);
-        screen_ = Screen::NowPlaying;
-        nav_focus_ = false;
-        doLoadLyric(song.mid);
-        setStatus("离线缓存播放");
+    if (busy_) {
+        setStatus("正在加载，请稍后再试");
         return;
     }
-    launch(kTaskSongUrl, "", &song);
+    selected_playlist_ = pl;
+    playlist_origin_ = screen_;
+    launch(kTaskPlaylistSongs);
+}
+
+void Ui::startQueue(const std::vector<Song> &songs, size_t index, bool offline) {
+    if (!queue_.select(songs, index)) return;
+    player_origin_ = screen_;
+    screen_ = Screen::NowPlaying;
+    nav_focus_ = false;
+    queue_offline_ = offline;
+    queue_failures_ = 0;
+    scheduleTrack();
+}
+
+void Ui::scheduleTrack() {
+    queue_active_ = false;
+    queue_pending_ = true;
+    lyric_ = LyricDoc();
+    lyric_mid_.clear();
+    auto state = player_.state();
+    if (state != PlayState::Idle && state != PlayState::Finished) {
+        player_.stop();
+        addCacheFromPlayer();
+    }
+}
+
+void Ui::trackFailed(const std::string &error) {
+    queue_active_ = false;
+    ++queue_failures_;
+    if (queue_.mode() == PlayMode::Single || queue_failures_ >= queue_.size() || queue_failures_ >= 5) {
+        setStatus(error + "，已停止连播", 5);
+        return;
+    }
+    setStatus(error + "，跳到下一首");
+    queue_.advance();
+    scheduleTrack();
+}
+
+void Ui::updateQueue() {
+    if (queue_active_) {
+        if (player_.finished()) {
+            addCacheFromPlayer();
+            queue_failures_ = 0;
+            queue_.advance(true);
+            scheduleTrack();
+        } else if (player_.hasError()) {
+            trackFailed(player_.error());
+        }
+    }
+    // Leave pending selections intact until the shared HTTP worker is available.
+    if (!queue_pending_ || busy_) return;
+    queue_pending_ = false;
+    const Song &song = queue_.current();
+    verbosef("queue position=%zu count=%zu mode=%d", queue_.position()+1, queue_.size(), (int)queue_.mode());
+    std::string path, ext;
+    if (cacheFindAudio(song.mid, path, ext)) {
+        player_.playFile(path, song);
+        queue_active_ = true;
+        doLoadLyric(song.mid);
+    } else if (queue_offline_) {
+        trackFailed("缓存文件不存在");
+    } else {
+        launch(kTaskSongUrl, "", &song);
+    }
 }
 
 void Ui::doOpenLogin() {
@@ -562,8 +619,7 @@ void Ui::doPollLogin() {
 void Ui::doLoadLyric(const std::string &mid) {
     if (mid.empty() || mid == lyric_mid_) return;
     lyric_mid_ = mid;
-    LyricDoc doc;
-    if (api_.lyric(mid, doc)) lyric_ = doc;
+    launch(kTaskLyric, mid);
 }
 
 void Ui::doRecommend() {
@@ -589,7 +645,7 @@ void Ui::addCacheFromPlayer() {
     e.ts = (int64_t)nowSeconds();
     cache_.add(e);
     cache_.save();
-    setStatus("已缓存：" + s.name);
+    if (screen_ == Screen::NowPlaying) setStatus("已缓存：" + s.name, 1.0);
 }
 
 int Ui::navCount() const { return api_.loggedIn() ? 5 : 6; }
@@ -609,6 +665,10 @@ std::string Ui::navLabel(int i) const {
 
 void Ui::openScreen(int i) {
     int base = api_.loggedIn() ? 0 : 1;
+    if (busy_ && (i - base == 2 || i < base)) {
+        setStatus("正在加载，请稍后再试");
+        return;
+    }
     if (base == 1 && i == 0) {
         doOpenLogin();
         return;
@@ -660,7 +720,12 @@ void Ui::handleInput() {
     bool go_rt = (down & HidNpadButton_Right) || ((held & HidNpadButton_Right) && repeat);
 
     // 全局播放控制
-    if (down & HidNpadButton_Plus) player_.togglePause();
+    if ((down & HidNpadButton_Plus) || (screen_ == Screen::NowPlaying && (down & HidNpadButton_A))) {
+        if (queue_.size() && !queue_active_ && !queue_pending_ && pending_kind_ != kTaskSongUrl) {
+            queue_failures_ = 0;
+            scheduleTrack();
+        } else player_.togglePause();
+    }
     if ((down & HidNpadButton_L) && player_.duration() > 0)
         player_.seek(player_.position() - 10.0);
     if ((down & HidNpadButton_R) && player_.duration() > 0)
@@ -678,37 +743,101 @@ void Ui::handleInput() {
             if (nav_cursor_ + 1 < navCount()) ++nav_cursor_;
             last_repeat_tick_ = now;
         }
-        if (down & HidNpadButton_A) openScreen(nav_cursor_);
+        if (down & HidNpadButton_A) {
+            openScreen(nav_cursor_);
+            return;
+        }
         // 首页按右键进入推荐网格
-        if ((down & HidNpadButton_Right) && screen_ == Screen::Home && !recommend_.empty())
+        if ((down & HidNpadButton_Right) && screen_ == Screen::Home && recommendationCount()) {
             nav_focus_ = false;
+            last_repeat_tick_ = now;
+            return;
+        }
     }
 
+    if (!nav_focus_) {
+        handleContentInput(down, now, go_up, go_dn, go_lt, go_rt);
+    }
+
+    // 返回
+    if (down & HidNpadButton_B) {
+        switch (screen_) {
+            case Screen::Home: break;
+            case Screen::Results: screen_ = Screen::Search; nav_focus_ = false; break;
+            case Screen::PlaylistSongs: screen_ = playlist_origin_; nav_focus_ = false; break;
+            case Screen::NowPlaying: screen_ = player_origin_; nav_focus_ = false; break;
+            case Screen::Settings:
+            case Screen::Playlists:
+            case Screen::Search:
+            case Screen::Cache:
+                screen_ = Screen::Home;
+                nav_focus_ = true;
+                break;
+            case Screen::Login:
+                screen_ = Screen::Settings;
+                nav_focus_ = false;
+                break;
+        }
+    }
+
+    // X：切播放页 / 进设置
+    if (down & HidNpadButton_X) {
+        if (screen_ != Screen::Cache) {
+            if (screen_ == Screen::NowPlaying) {
+                screen_ = player_origin_;
+                nav_focus_ = false;
+            } else if (queue_.size()) {
+                player_origin_ = screen_;
+                screen_ = Screen::NowPlaying;
+                nav_focus_ = false;
+            } else {
+                screen_ = Screen::Settings;
+                nav_focus_ = false;
+            }
+        }
+    }
+
+    // Y：刷新 / 重输关键词
+    if (down & HidNpadButton_Y) {
+        if (screen_ == Screen::Results) {
+            screen_ = Screen::Search;
+            nav_focus_ = false;
+        } else if (screen_ == Screen::Login && !busy_) {
+            doOpenLogin();
+        } else if (screen_ == Screen::Playlists) {
+            doLoadPlaylists();
+        } else if (screen_ == Screen::Home) {
+            recommend_loaded_ = false;
+            doRecommend();
+        }
+    }
+}
+
+void Ui::handleContentInput(u64 down, uint64_t now, bool go_up, bool go_dn, bool go_lt, bool go_rt) {
     switch (screen_) {
         case Screen::Home: {
-            if (!nav_focus_) {
-                if (go_lt) {
-                    if (recommend_.empty() || rec_cursor_ % kGridCols == 0)
-                        nav_focus_ = true;
-                    else
-                        --rec_cursor_;
-                    last_repeat_tick_ = now;
-                }
-                if (go_rt) {
-                    if (rec_cursor_ + 1 < (int)recommend_.size()) ++rec_cursor_;
-                    last_repeat_tick_ = now;
-                }
-                if (go_up && rec_cursor_ - kGridCols >= 0) {
-                    rec_cursor_ -= kGridCols;
-                    last_repeat_tick_ = now;
-                }
-                if (go_dn && rec_cursor_ + kGridCols < (int)recommend_.size()) {
-                    rec_cursor_ += kGridCols;
-                    last_repeat_tick_ = now;
-                }
-                if ((down & HidNpadButton_A) && rec_cursor_ < (int)recommend_.size())
-                    doPlaySong(recommend_[rec_cursor_]);
-                if (down & HidNpadButton_Right && recommend_.empty()) nav_focus_ = true;
+            if (go_lt) {
+                if (!recommendationCount() || rec_cursor_ % kGridCols == 0)
+                    nav_focus_ = true;
+                else
+                    --rec_cursor_;
+                last_repeat_tick_ = now;
+            }
+            if (go_rt) {
+                if (rec_cursor_ + 1 < recommendationCount()) ++rec_cursor_;
+                last_repeat_tick_ = now;
+            }
+            if (go_up && rec_cursor_ - kGridCols >= 0) {
+                rec_cursor_ -= kGridCols;
+                last_repeat_tick_ = now;
+            }
+            if (go_dn && rec_cursor_ + kGridCols < recommendationCount()) {
+                rec_cursor_ += kGridCols;
+                last_repeat_tick_ = now;
+            }
+            if ((down & HidNpadButton_A) && rec_cursor_ < recommendationCount()) {
+                if (!rec_playlists_.empty()) doLoadPlaylistSongs(rec_playlists_[rec_cursor_]);
+                else startQueue(recommend_, rec_cursor_);
             }
             break;
         }
@@ -723,7 +852,7 @@ void Ui::handleInput() {
             }
             if (go_lt) nav_focus_ = true;
             if ((down & HidNpadButton_A) && result_cursor_ < (int)results_.size())
-                doPlaySong(results_[result_cursor_]);
+                startQueue(results_, result_cursor_);
             break;
         }
         case Screen::Playlists: {
@@ -741,7 +870,7 @@ void Ui::handleInput() {
             if (go_up || go_dn) last_repeat_tick_ = now;
             if (go_lt) nav_focus_ = true;
             if ((down & HidNpadButton_A) && pl_song_cursor_ < (int)pl_songs_.size())
-                doPlaySong(pl_songs_[pl_song_cursor_]);
+                startQueue(pl_songs_, pl_song_cursor_);
             break;
         }
         case Screen::Cache: {
@@ -765,20 +894,17 @@ void Ui::handleInput() {
                 }
             }
             if ((down & HidNpadButton_A) && cache_cursor_ < n) {
-                const CacheEntry e = cache_.entries()[cache_cursor_];
-                Song s;
-                s.mid = e.mid;
-                s.name = e.name;
-                s.singer = e.singer;
-                s.album = e.album;
-                s.album_mid = e.album_mid;
-                lyric_mid_.clear();
-                lyric_ = LyricDoc();
-                player_.playFile(cacheAudioPath(e.mid, e.ext), s);
-                screen_ = Screen::NowPlaying;
-                nav_focus_ = false;
-                doLoadLyric(s.mid);
-                setStatus("离线播放：" + (e.name.empty() ? e.mid : e.name));
+                std::vector<Song> songs;
+                for (auto &e : cache_.entries()) {
+                    Song s;
+                    s.mid = e.mid;
+                    s.name = e.name;
+                    s.singer = e.singer;
+                    s.album = e.album;
+                    s.album_mid = e.album_mid;
+                    songs.push_back(std::move(s));
+                }
+                startQueue(songs, cache_cursor_, true);
             }
             if (down & HidNpadButton_Y) {
                 if (!cache_.entries().empty()) {
@@ -796,6 +922,10 @@ void Ui::handleInput() {
             if (go_up || go_dn) last_repeat_tick_ = now;
             if (go_lt) nav_focus_ = true;
             if (down & HidNpadButton_A) {
+                if (busy_ && settings_cursor_ <= 2) {
+                    setStatus("正在加载，请稍后再试");
+                    break;
+                }
                 switch (settings_cursor_) {
                     case 0: {
                         if (api_.loggedIn()) {
@@ -803,6 +933,11 @@ void Ui::handleInput() {
                             api_.saveSession("sdmc:/switch/qqmusic/cookies.txt");
                             recommend_loaded_ = false;
                             recommend_.clear();
+                            rec_playlists_.clear();
+                            rec_error_.clear();
+                            rec_cursor_ = 0;
+                            playlists_.clear();
+                            pl_songs_.clear();
                             setStatus("已退出登录");
                         } else {
                             doOpenLogin();
@@ -860,6 +995,14 @@ void Ui::handleInput() {
             break;
         }
         case Screen::NowPlaying:
+            if (down & HidNpadButton_Y) queue_.cycleMode();
+            if (queue_.size() && (down & (HidNpadButton_Left | HidNpadButton_Right))) {
+                if (down & HidNpadButton_Left) queue_.previous();
+                else queue_.advance();
+                queue_failures_ = 0;
+                scheduleTrack();
+            }
+            break;
         case Screen::Login:
         case Screen::Search:
             if (go_lt) nav_focus_ = true;
@@ -867,6 +1010,11 @@ void Ui::handleInput() {
                 SwkbdConfig kbd;
                 if (R_SUCCEEDED(swkbdCreate(&kbd, 0))) {
                     swkbdConfigMakePresetDefault(&kbd);
+                    swkbdConfigSetType(&kbd, SwkbdType_All);
+                    swkbdConfigSetDicFlag(&kbd, 1);
+                    swkbdConfigSetReturnButtonFlag(&kbd, 0);
+                    swkbdConfigSetStringLenMax(&kbd, 60);
+                    swkbdConfigSetOkButtonText(&kbd, "搜索");
                     swkbdConfigSetGuideText(&kbd, "搜索歌曲 / 歌手 / 专辑");
                     char buf[256] = {0};
                     if (keyword_.size() < sizeof(buf))
@@ -884,58 +1032,6 @@ void Ui::handleInput() {
             break;
         default: break;
     }
-
-    // 返回
-    if (down & HidNpadButton_B) {
-        switch (screen_) {
-            case Screen::Home: break;
-            case Screen::Results: screen_ = Screen::Search; nav_focus_ = false; break;
-            case Screen::PlaylistSongs: screen_ = Screen::Playlists; nav_focus_ = false; break;
-            case Screen::NowPlaying:
-            case Screen::Settings:
-            case Screen::Playlists:
-            case Screen::Search:
-            case Screen::Cache:
-                screen_ = Screen::Home;
-                nav_focus_ = true;
-                break;
-            case Screen::Login:
-                screen_ = Screen::Settings;
-                nav_focus_ = false;
-                break;
-        }
-    }
-
-    // X：切播放页 / 进设置
-    if (down & HidNpadButton_X) {
-        if (screen_ != Screen::Cache) {
-            if (screen_ == Screen::NowPlaying) {
-                screen_ = Screen::Home;
-                nav_focus_ = true;
-            } else if (player_.state() != PlayState::Idle) {
-                screen_ = Screen::NowPlaying;
-                nav_focus_ = false;
-            } else {
-                screen_ = Screen::Settings;
-                nav_focus_ = false;
-            }
-        }
-    }
-
-    // Y：刷新 / 重输关键词
-    if (down & HidNpadButton_Y) {
-        if (screen_ == Screen::Results) {
-            screen_ = Screen::Search;
-            nav_focus_ = false;
-        } else if (screen_ == Screen::Login) {
-            doOpenLogin();
-        } else if (screen_ == Screen::Playlists) {
-            doLoadPlaylists();
-        } else if (screen_ == Screen::Home) {
-            recommend_loaded_ = false;
-            doRecommend();
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -945,8 +1041,13 @@ void Ui::handleInput() {
 void Ui::frame() {
     handleInput();
     pollAsync();
+    if (search_pending_ && !busy_) {
+        search_pending_ = false;
+        if (screen_ == Screen::Search) doSearch();
+    }
     player_.tick();
     addCacheFromPlayer();
+    updateQueue();
     covers_.pump();
 
     if (screen_ == Screen::Login && qr_state_ < 2 && !busy_ && nowSeconds() >= qr_next_poll_)
@@ -1013,7 +1114,7 @@ void Ui::drawNav() {
                        (screen_ == Screen::Search && idx == 1) ||
                        (screen_ == Screen::Results && idx == 1) ||
                        (screen_ == Screen::Playlists && idx == 2) ||
-                       (screen_ == Screen::PlaylistSongs && idx == 2) ||
+                       (screen_ == Screen::PlaylistSongs && idx == (playlist_origin_ == Screen::Home ? 0 : 2)) ||
                        (screen_ == Screen::Cache && idx == 3) ||
                        (screen_ == Screen::Settings && idx == 4) ||
                        (screen_ == Screen::Login && i == 0));
@@ -1052,10 +1153,9 @@ void Ui::drawPlayGlyph(int cx, int cy, bool playing) {
         fillRoundRect(cx - 7, cy - 9, 5, 18, 2, Color{12, 12, 14});
         fillRoundRect(cx + 2, cy - 9, 5, 18, 2, Color{12, 12, 14});
     } else {
-        // 三角形用逐行填充
-        for (int i = 0; i < 16; ++i) {
-            int w = 16 - i;
-            fillRect(cx - 5 + i, cy - 8 + i / 2, w / 2 + 1, 1, Color{12, 12, 14});
+        for (int dx = 0; dx <= 16; ++dx) {
+            int half = (10 * (16 - dx) + 8) / 16;
+            fillRect(cx - 6 + dx, cy - half, 1, 2 * half + 1, Color{12, 12, 14});
         }
     }
 }
@@ -1111,7 +1211,7 @@ void Ui::drawFooterPlayer() {
 
     // 进度
     int bar_x = kNavW + 420;
-    int bar_w = 520;
+    int bar_w = 366;
     int bar_y = top + 46;
     fillRoundRect(bar_x, bar_y, bar_w, 4, 2, kPanelHi);
     double pos = player_.position(), dur = player_.duration();
@@ -1127,11 +1227,17 @@ void Ui::drawFooterPlayer() {
 
     // 控制按钮
     int by = top + 46;
-    fillCircle(bar_x + bar_w + 40, by, 14, kPanelHi);
-    for (int i = 0; i < 5; ++i) fillRect(bar_x + bar_w + 37 - 6 + i, by - 8 + i, 1, 16 - i * 2, kSub);
-    drawPlayGlyph(bar_x + bar_w + 92, by, player_.state() == PlayState::Playing);
-    fillCircle(bar_x + bar_w + 144, by, 14, kPanelHi);
-    for (int i = 0; i < 5; ++i) fillRect(bar_x + bar_w + 136 + i, by - 8 + i, 1, 16 - i * 2, kSub);
+    int center = bar_x + bar_w + 92;
+    for (int dir : {-1, 1}) {
+        int x = center + 52 * dir;
+        fillCircle(x, by, 14, kPanelHi);
+        fillRect(x + dir * 6 - 1, by - 6, 2, 13, kSub);
+        for (int dx = 0; dx <= 9; ++dx) {
+            int half = 6 * (9 - dx) / 9;
+            fillRect(x + dir * (dx - 5), by - half, 1, 2 * half + 1, kSub);
+        }
+    }
+    drawPlayGlyph(center, by, player_.state() == PlayState::Playing);
 
     textClip(bar_x + bar_w + 168, by - 10, 90, qualityLabel(player_.quality()), kDim, font_xs_);
 }
@@ -1157,7 +1263,7 @@ void Ui::drawHome() {
         drawCover(x0 + 16, y0 + 14, 104, "", "");
 
     textClip(x0 + 140, y0 + 26, w - 300, has ? s.name : "欢迎使用 QQ 音乐", kText, font_l_);
-    textClip(x0 + 140, y0 + 66, w - 300, has ? s.singer + " · " + s.album : "扫码登录后可看每日推荐与歌单",
+    textClip(x0 + 140, y0 + 66, w - 300, has ? s.singer + " · " + s.album : "扫码登录后可看推荐歌单与我的歌单",
              kSub, font_s_);
     text(x0 + 140, y0 + 96,
          has ? (player_.state() == PlayState::Playing ? "正在播放" : "已暂停") : "ZR 音量 · Plus 暂停 · X 播放页",
@@ -1166,60 +1272,46 @@ void Ui::drawHome() {
     // 右侧按钮提示
     text(x0 + w - 150, y0 + 50, has ? "X 打开播放页" : "设置里扫码登录", kAccent, font_xs_);
 
-    // 每日推荐
     int gy = y0 + 152;
-    text(x0, gy, "每日推荐", kText, font_m_);
-    std::string hint = recommend_.empty() ? "Y 重新加载" : std::to_string(recommend_.size()) + " 首";
+    bool playlists = !rec_playlists_.empty();
+    int total = recommendationCount();
+    text(x0, gy, playlists || !total ? "推荐歌单" : "推荐单曲", kText, font_m_);
+    std::string hint = "Y 刷新";
+    if (total) hint = std::to_string(rec_cursor_ + 1) + " / " + std::to_string(total) +
+                      (playlists ? "    A 打开    " : "    A 播放    ") + hint;
     text(x0 + w - textW(hint, font_xs_), gy + 6, hint, kDim, font_xs_);
-
     gy += 40;
-    if (recommend_.empty()) {
+    if (!total) {
         fillRoundRect(x0, gy, w, 180, 14, kPanelSoft);
-        textCenter(x0 + w / 2, gy + 76,
-                   api_.loggedIn() ? "正在获取每日推荐…" : "登录后才会有每日推荐", kSub, font_s_);
+        std::string message = pending_kind_ == kTaskRecommend ? "正在获取推荐歌单…" :
+            !rec_error_.empty() ? rec_error_ + "，按 Y 重试" :
+            api_.loggedIn() ? "按 Y 加载推荐歌单" : "登录后查看推荐歌单";
+        textCenter(x0 + w / 2, gy + 76, message, kSub, font_s_);
         return;
     }
 
+    // A full row of square covers fits between the welcome panel and the player.
     const int card_w = (w - (kGridCols - 1) * kGridGap) / kGridCols;
-    const int cover = card_w;
-    const int card_h = cover + 46;
-
-    int start = 0;
-    int rows = 2;
-    int total = (int)recommend_.size();
-    int visible = kGridCols * rows;
-    if (rec_cursor_ >= start + visible) start = rec_cursor_ - visible + 1;
-    if (start > total - 1) start = std::max(0, total - 1);
-    start -= start % kGridCols;
-
-    int max_y = kScreenH - kFooterH - 8;
-    for (int i = start; i < total && i < start + visible; ++i) {
-        int rel = i - start;
-        int col = rel % kGridCols;
-        int row = rel / kGridCols;
-        int cx = x0 + col * (card_w + kGridGap);
-        int cy = gy + row * (card_h + 12);
-        if (cy + card_h > max_y) break;
-
+    int start = rec_cursor_ / kGridCols * kGridCols;
+    for (int i = start; i < total && i < start + kGridCols; ++i) {
+        int cx = x0 + (i - start) * (card_w + kGridGap);
         bool sel = !nav_focus_ && i == rec_cursor_;
-        if (sel) fillRoundRect(cx - 6, cy - 6, card_w + 12, card_h + 12, 14, kPanelHi);
-
-        SDL_Texture *tex = nullptr;
-        if (!recommend_[i].album_mid.empty()) {
-            covers_.request(recommend_[i].album_mid,
-                            QQMusicApi::coverUrl(recommend_[i].album_mid));
-            tex = covers_.get(recommend_[i].album_mid);
-        }
-        if (tex) {
-            SDL_Rect dst{cx, cy, cover, cover};
-            SDL_RenderCopy(renderer_, tex, nullptr, &dst);
+        if (sel) fillRoundRect(cx - 6, gy - 6, card_w + 12, card_w + 66, 14, kPanelHi);
+        if (playlists) {
+            const auto &pl = rec_playlists_[i];
+            drawCover(cx, gy, card_w, "pl_" + pl.dissid, QQMusicApi::normalizeCoverUrl(pl.cover));
         } else {
-            fillRoundRect(cx, cy, cover, cover, 10, kPanelHi);
-            fillCircle(cx + cover / 2, cy + cover / 2, cover / 6, kPanelSoft);
+            const auto &mid = recommend_[i].album_mid;
+            drawCover(cx, gy, card_w, mid, QQMusicApi::coverUrl(mid));
         }
-        textClip(cx, cy + cover + 8, card_w, recommend_[i].name, sel ? kText : kText, font_s_);
-        textClip(cx, cy + cover + 28, card_w, recommend_[i].singer, kSub, font_xs_);
+        std::string name = playlists ? rec_playlists_[i].name : recommend_[i].name;
+        std::string subtitle = playlists ? rec_playlists_[i].creator : recommend_[i].singer;
+        if (playlists && rec_playlists_[i].song_count > 0)
+            subtitle = std::to_string(rec_playlists_[i].song_count) + " 首  " + subtitle;
+        textClip(cx, gy + card_w + 8, card_w, name, sel ? kAccent : kText, font_s_);
+        textClip(cx, gy + card_w + 32, card_w, subtitle, kSub, font_xs_);
     }
+    text(x0, gy + card_w + 84, "左右选择   上下换行", kSub, font_xs_);
 }
 
 // ---------------------------------------------------------------------------
@@ -1245,7 +1337,8 @@ void Ui::drawSearch() {
     int ty = y0 + 100;
     text(x0, ty, "提示", kText, font_m_);
     const char *tips[] = {
-        "搜索结果里按 A 直接播放，缓存过的歌离线也能放",
+        "在系统键盘上切换输入语言，可输入中文、日文等",
+        "按 A 从选中歌曲开始连播本次搜索结果，播放页按 Y 切换模式",
         "Plus 暂停 / L R 快退快进 10 秒 / ZL ZR 音量",
         "缓存页可以单首删除，也可以一次清空",
         "如果没有登录，只能在搜索结果里播放免费曲目",
@@ -1349,7 +1442,7 @@ void Ui::drawPlaylists() {
 }
 
 void Ui::drawPlaylistSongs() {
-    drawTopBar(pl_title_.empty() ? "歌单" : pl_title_);
+    drawTopBar(selected_playlist_.name.empty() ? "歌单" : selected_playlist_.name);
 
     int x0 = kNavW + kPadX;
     int y0 = kTopH + 12;
@@ -1559,7 +1652,10 @@ void Ui::drawNowPlaying() {
     text(kPadX, 34, "正在播放", kSub, font_xs_);
     text(kScreenW - kPadX - textW("X 返回", font_xs_), 34, "X 返回", kDim, font_xs_);
 
-    Song s = player_.currentSong();
+    const Song &s = queue_.current();
+    std::string mode = std::string("Y  ") + queue_.label() + "     " +
+                       std::to_string(queue_.position()+1) + " / " + std::to_string(queue_.size());
+    text(180, 34, mode, kAccent, font_xs_);
 
     // 封面
     int cover = 320;
@@ -1578,7 +1674,8 @@ void Ui::drawNowPlaying() {
     // 进度 + 控制
     int bar_x = cx, bar_w = cover;
     int bar_y = cy + cover + 146;
-    double pos = player_.position(), dur = player_.duration();
+    double pos = queue_active_ ? player_.position() : 0;
+    double dur = queue_active_ ? player_.duration() : s.duration_ms / 1000.0;
     double ratio = dur > 0 ? pos / dur : 0.0;
     if (ratio < 0) ratio = 0;
     if (ratio > 1) ratio = 1;
@@ -1589,16 +1686,19 @@ void Ui::drawNowPlaying() {
     text(bar_x + bar_w - textW(formatMs((int64_t)(dur * 1000)), font_xs_), bar_y + 14,
          formatMs((int64_t)(dur * 1000)), kDim, font_xs_);
 
+    text(cx + 30, bar_y + 56, "上一首", kSub, font_s_);
+    text(cx + cover - 80, bar_y + 56, "下一首", kSub, font_s_);
     drawPlayGlyph(cx + cover / 2, bar_y + 66, player_.state() == PlayState::Playing);
     text(cx + cover / 2 - 60, bar_y + 100, qualityLabel(player_.quality()),
          kAccent, font_xs_);
-    if (player_.currentIsCached()) text(cx + cover / 2 + 20, bar_y + 100, "离线", kDim, font_xs_);
+    if (queue_active_ && player_.currentIsCached()) text(cx + cover / 2 + 20, bar_y + 100, "离线", kDim, font_xs_);
 
     // 歌词
     int lx = 520, lw = kScreenW - lx - 80;
     fillRoundRect(lx - 24, 60, lw + 48, kScreenH - 120, 18, Color{0, 0, 0, 70});
     if (lyric_.lines.empty()) {
-        textCenter(lx + lw / 2, 320, busy_ ? "正在获取歌词…" : "暂无歌词", kDim, font_s_);
+        textCenter(lx + lw / 2, 320, queue_pending_ || pending_kind_ == kTaskSongUrl || player_.state() == PlayState::Loading ?
+                   "正在缓冲…" : pending_kind_ == kTaskLyric ? "正在获取歌词…" : "暂无歌词", kDim, font_s_);
     } else {
         int cur = lyric_.timed ? lyric_.indexAt(pos) : -1;
         int cy0 = 300;
@@ -1618,8 +1718,8 @@ void Ui::drawNowPlaying() {
                 textCenter(lx + lw / 2, y, t, c, f);
             }
         }
-        text(lx, kScreenH - 100, "L R 快退快进 10 秒   ZL ZR 音量   Plus 暂停", kDim, font_xs_);
     }
+    text(lx, kScreenH - 100, "左右切歌   A 播放 / 暂停   Y 切换模式   L R 快退快进   ZL ZR 音量", kSub, font_xs_);
 }
 
 } // namespace qqm

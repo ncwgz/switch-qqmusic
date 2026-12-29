@@ -29,7 +29,8 @@ struct Playlist {
     std::string name;
     std::string cover;
     std::string creator;
-    int64_t song_count = 0;
+    int32_t song_count = 0;
+    int32_t dirid = 0;
 };
 
 struct LyricLine {
@@ -83,8 +84,10 @@ public:
     // ---------- 数据 ----------
     bool search(const std::string &keyword, int page, int page_size, std::vector<Song> &out,
                 std::string &error);
-    bool dailyRecommend(std::vector<Song> &out, std::string &error);
-    bool playlistSongs(const std::string &dissid, std::vector<Song> &out, std::string &error);
+    bool recommendedPlaylists(std::vector<Playlist> &out, std::string &error);
+    bool dailyRecommend(std::vector<Song> &out, std::string &error,
+                        std::vector<Playlist> *playlists = nullptr);
+    bool playlistSongs(const Playlist &playlist, std::vector<Song> &out, std::string &error);
     bool myPlaylists(std::vector<Playlist> &out, std::string &error);
 
     // 取直链：按 Quality 请求，失败自动往下降一档
