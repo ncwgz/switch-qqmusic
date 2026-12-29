@@ -35,6 +35,18 @@ class Fixture(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         ck = self.headers.get('Cookie', '')
         assert 'partial' not in ck
+        if path == '/file':
+            assert not ck and self.path == '/file?private=test_link'
+            host = self.headers['Host']
+            self.server.requests.append(host)
+            if host == 'example.invalid':
+                return self.respond(404, 'x'*64)
+            assert host == 'backup.invalid'
+            data = self.server.tone
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
         if path == '/ptqrshow':
             assert not ck
             self.server.case = next(CASES)
@@ -85,13 +97,24 @@ class Fixture(BaseHTTPRequestHandler):
             if method == 'DoSearchForQQMusicDesktop':
                 return self.respond(200, '{"req_1":{"code":0,"data":{"body":{"song":{"list":[]}}}}}')
             if method == 'GetPlaylistByUin':
-                return self.respond(200, '{"req_1":{"code":0,"data":{"v_playlist":[]}}}')
+                return self.respond(200, json.dumps({'req_1': {'code': 0, 'data': {'v_playlist': [
+                    {'tid': 100+i, 'title': 'test_playlist', 'songNum': 2} for i in range(9)]}}}))
             if method == 'CgiGetDiss':
+                if request['param']['disstid'] == 0:
+                    assert request['param']['dirid'] == 201 and request['param']['enc_host_uin'] == 'test_owner'
                 return self.respond(200, '{"req_1":{"code":0,"data":{"songlist":[]}}}')
-            if method == 'GetRecommendFeed':
-                return self.respond(200, '{"req_2":{"code":900,"msg":"test_private_message"}}')
+            if method == 'get_recommend_feed':
+                assert request['param'] == dict(direction=0, page=1, s_num=0, v_cache=[])
+                if not self.server.feed:
+                    self.server.feed = True
+                    return self.respond(200, '{"req_2":{"code":40000,"msg":"test_private_message"}}')
+                song = {'mid': 'test_track', 'interval': 2, 'file': {'media_mid': 'test_media'}}
+                shelf = {'v_niche': [{'v_card': [{'track': song}]}]}
+                return self.respond(200, json.dumps({'req_2': {'code': 0, 'data': {'v_shelf': [shelf]}}}))
             assert method == 'CgiGetVkey' and request['param']['filename']
             track = request['param']['songmid'][0]
+            if self.server.feed:
+                assert request['param']['filename'] == ['M800test_media.mp3']
             if track == 'test_missing':
                 return self.respond(200, '{"msg":"test_private_message"}')
             if track == 'test_invalid':
@@ -104,10 +127,10 @@ class Fixture(BaseHTTPRequestHandler):
             item_code = 104003 if track == 'test_item_error' else 0
             return self.respond(200, json.dumps({'code': 0, 'req_1': {'code': 0, 'data': {
                 'midurlinfo': [{'result': item_code, 'purl': url}],
-                'sip': ['https://example.invalid/']}}}))
+                'sip': ['https://example.invalid/', 'https://example.invalid', 'https://backup.invalid/']}}}))
         assert not ck
         assert json.loads(body)['req']['param']['code'] == 'test_code'
-        self.respond(200, '{"req":{"code":0,"data":{"musicid":987654321,"musickey":"test_music"}}}')
+        self.respond(200, '{"req":{"code":0,"data":{"musicid":987654321,"musickey":"test_music","encryptUin":"test_owner"}}}')
 
 
 def run():
@@ -116,15 +139,17 @@ def run():
         work = Path(tmp)
         binary = work / 'login'
         subprocess.run(['g++', '-std=c++17', '-Isrc', 'tests/login.cpp', 'src/api.cpp',
-                        'src/util.cpp', 'src/http.cpp', '-Wl,--wrap=curl_easy_perform',
+                        '-Itests/mock', '-Ithird_party', '-pthread', 'src/player.cpp', 'src/stream.cpp',
+                        'src/decoder.cpp', 'src/audio_out.cpp', 'src/cache.cpp', 'src/util.cpp', 'src/http.cpp', '-Wl,--wrap=curl_easy_perform',
                         '-lcurl', '-o', binary], cwd=root, check=True)
         (work / 'romfs:').mkdir()
         logs = work / 'sdmc:/switch/qqmusic/logs'
         logs.mkdir(parents=True)
+        (logs.parent / 'cache/audio').mkdir(parents=True)
         (logs / 'app.log').write_text('test_preexisting_log')
         (work / 'partial.txt').write_text('qm_keyst=partial;')
         ca = work / 'romfs:/cacert.pem'
-        hosts = ['ssl.ptlogin2.qq.com', 'ssl.ptlogin2.graph.qq.com', 'graph.qq.com', 'u.y.qq.com']
+        hosts = ['ssl.ptlogin2.qq.com', 'ssl.ptlogin2.graph.qq.com', 'graph.qq.com', 'u.y.qq.com', 'example.invalid', 'backup.invalid']
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-subj', '/CN=local-test', '-addext', 'subjectAltName=' +
                         ','.join('DNS:' + h for h in hosts), '-keyout', 'key.pem', '-out', ca],
@@ -132,6 +157,11 @@ def run():
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(ca, work / 'key.pem')
         with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
+            server.requests = []
+            server.feed = False
+            server.tone = subprocess.check_output([
+                'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=2',
+                '-ac', '2', '-b:a', '128k', '-f', 'mp3', 'pipe:1'])
             server.socket = ctx.wrap_socket(server.socket, server_side=True)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
@@ -140,14 +170,18 @@ def run():
                 assert b'test_' not in result.stdout and b'ptsigx=' not in result.stdout
                 print(result.stdout.decode(), result.stderr.decode())
                 result.check_returncode()
+                assert server.requests == ['example.invalid', 'backup.invalid', 'example.invalid', 'backup.invalid']
+                assert (logs.parent / 'cache/audio/fallback.mp3').read_bytes() == server.tone
+                assert (logs.parent / 'cache/audio/primary.mp3').read_bytes() == server.tone
+                assert not list((logs.parent / 'cache/audio').glob('missing*'))
                 trace = (logs / 'verbose.log').read_text()
                 for marker in ('test_', 'old_capture', 'disabled_', '987654321', 'https://', 'ptsigx',
                                'p_skey', 'qm_keyst', 'musickey', 'Cookie:', 'authst'):
                     assert marker not in trace, marker
                 for marker in ('vkey http=200 curl=0', 'vkey http=503', 'body=markup', 'req_1=missing',
                                'req_1=invalid', 'top=2001', 'item=104003', 'purl=empty', 'purl=relative',
-                               'v_playlist=array count=0', 'playlist_songs received=0', 'req_2=900',
-                               'recommend v_shelf=missing', 'search received=0'):
+                               'v_playlist=array count=9', 'playlist_songs received=0', 'req_2=40000',
+                               'recommend shelves=1 parsed=1', 'primary_http=404 retry=alternate', 'search received=0'):
                     assert marker in trace, marker
                 print('Verbose log tests passed')
                 assert b'test_key' not in (work / 'saved.txt').read_bytes()

@@ -43,6 +43,8 @@ public:
     HttpResult postForm(const std::string &url, const std::string &form,
                         const std::string &referer = "");
 
+    long lastStatus() const;
+
     // 大文件下载（音频整曲），可取消
     bool download(const std::string &url, std::vector<unsigned char> &out,
                   const std::string &referer = "", const std::atomic<bool> *cancel = nullptr);

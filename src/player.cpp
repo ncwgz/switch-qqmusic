@@ -47,10 +47,6 @@ Player::~Player() {
 
 bool Player::init(HttpClient *http) {
     http_ = http;
-    // 把登录态同步给音频专用句柄（直链一般不带鉴权，但保底）
-    if (http) {
-        for (const auto &kv : http->cookies()) audio_http_.setCookie(kv.first, kv.second);
-    }
     mkdir("sdmc:/switch/qqmusic", 0777);
     mkdir(kCacheAudioDir, 0777);
     return audio_.init();
@@ -86,7 +82,8 @@ bool Player::takeCacheEvent(std::string &path, std::string &ext) {
     return !path.empty();
 }
 
-void Player::playUrl(const std::string &url, const Song &song) {
+void Player::playUrl(const SongUrl &source, const Song &song) {
+    const auto &url = source.url;
     if (url.empty()) {
         std::lock_guard<std::mutex> lock(mutex_);
         error_ = "播放地址为空";
@@ -100,7 +97,7 @@ void Player::playUrl(const std::string &url, const Song &song) {
         playFile(cached, song);
         return;
     }
-    startThread(url, false, song);
+    startThread(url, false, song, source.alternate);
 }
 
 void Player::fail(const std::string &msg) {
@@ -133,7 +130,8 @@ void Player::stopThread() {
     cancel_ = false;
 }
 
-void Player::startThread(const std::string &url, bool is_file, const Song &song) {
+void Player::startThread(const std::string &url, bool is_file, const Song &song,
+                         const std::string &alternate) {
     stopThread();
 
     {
@@ -151,7 +149,7 @@ void Player::startThread(const std::string &url, bool is_file, const Song &song)
     seek_request_ = -1;
     state_ = PlayState::Loading;
 
-    auto *job = new ThreadJob{this, url, is_file, song};
+    auto *job = new ThreadJob{this, url, is_file, song, alternate};
 
     // cpuid 给 -2：不绑定核心，由内核自行调度。
     // 之前写死 core 3 会撞上系统保留核，threadCreate 直接失败。
@@ -210,11 +208,11 @@ void Player::tick() {
 
 void Player::threadEntry(void *arg) {
     auto *job = static_cast<ThreadJob *>(arg);
-    job->self->threadMain(job->url, job->is_file, job->song);
+    job->self->threadMain(job->url, job->is_file, job->song, job->alternate);
     delete job;
 }
 
-void Player::threadMain(std::string url, bool is_file, Song song) {
+void Player::threadMain(std::string url, bool is_file, Song song, const std::string &alternate) {
     verbosef("player source=%s", is_file ? "cache" : "network");
     logf("[player] start %s", is_file ? "file" : "url");
 
@@ -293,7 +291,7 @@ void Player::threadMain(std::string url, bool is_file, Song song) {
                         delete dec;
                     }
                 }
-            } else {
+            } else if (!src.failed()) {
                 logf("[player] 流式缓冲超时（%zu 字节），回退整曲下载", src.received());
             }
             src.cancel();
@@ -304,11 +302,21 @@ void Player::threadMain(std::string url, bool is_file, Song song) {
     if (cancel_.load()) return;
 
     // ---- 2) 回退：整曲下载后解码（老路径，保证不比以前差）----
+    // The streaming worker has joined, so the curl handle is idle here.
+    if (fell_back && audio_http_.lastStatus() == 404) {
+        if (alternate.empty()) {
+            fail("播放地址不存在 (HTTP 404)");
+            return;
+        }
+        url = alternate;
+        verbosef("player primary_http=404 retry=alternate");
+    }
     if (fell_back) logf("[player] 使用整曲下载模式");
     std::vector<unsigned char> bytes;
     if (!audio_http_.download(url, bytes, "https://y.qq.com/", &cancel_)) {
         if (cancel_.load()) return;
-        fail("下载失败（网络或版权限制）");
+        const auto status = audio_http_.lastStatus();
+        fail(status >= 400 ? "下载失败 (HTTP " + std::to_string(status) + ")" : "下载失败，请检查网络");
         return;
     }
     logf("[player] 下载完成 %zu 字节", bytes.size());

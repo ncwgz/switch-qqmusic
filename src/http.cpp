@@ -297,6 +297,12 @@ static HttpResult perform(CURL *curl, const std::string &url,
     return result;
 }
 
+long HttpClient::lastStatus() const {
+    long status = 0;
+    if (curl_) curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &status);
+    return status;
+}
+
 bool HttpClient::download(const std::string &url, std::vector<unsigned char> &out,
                           const std::string &referer, const std::atomic<bool> *cancel) {
     if (!curl_) return false;
@@ -327,11 +333,8 @@ bool HttpClient::download(const std::string &url, std::vector<unsigned char> &ou
         curl_easy_setopt(curl_, CURLOPT_NOPROGRESS, 0L);
     }
 
-    curl_slist *hdrs = nullptr;
-    std::string ck = cookieHeader();
-    if (!ck.empty()) hdrs = curl_slist_append(hdrs, ("Cookie: " + ck).c_str());
-    if (hdrs) curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, hdrs);
-
+    // The media URL already carries its authorization. Never forward account cookies.
+    curl_easy_setopt(curl_, CURLOPT_FAILONERROR, 1L);
     CURLcode code = curl_easy_perform(curl_);
     if (verboseEnabled()) {
         long http = 0;
@@ -340,7 +343,6 @@ bool HttpClient::download(const std::string &url, std::vector<unsigned char> &ou
         curl_easy_getinfo(curl_, CURLINFO_TOTAL_TIME, &seconds);
         verbosef("download http=%ld curl=%d ms=%.0f", http, (int)code, seconds * 1000);
     }
-    if (hdrs) curl_slist_free_all(hdrs);
 
     if (code != CURLE_OK) {
         logf("[http] download failed: %s", curl_easy_strerror(code));
@@ -401,11 +403,8 @@ bool HttpClient::downloadStream(const std::string &url, StreamWriteFn fn, void *
         curl_easy_setopt(curl_, CURLOPT_NOPROGRESS, 0L);
     }
 
-    curl_slist *hdrs = nullptr;
-    std::string ck = cookieHeader();
-    if (!ck.empty()) hdrs = curl_slist_append(hdrs, ("Cookie: " + ck).c_str());
-    if (hdrs) curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, hdrs);
-
+    // The media URL already carries its authorization. Never forward account cookies.
+    curl_easy_setopt(curl_, CURLOPT_FAILONERROR, 1L);
     CURLcode code = curl_easy_perform(curl_);
     if (verboseEnabled()) {
         long http = 0;
@@ -414,7 +413,6 @@ bool HttpClient::downloadStream(const std::string &url, StreamWriteFn fn, void *
         curl_easy_getinfo(curl_, CURLINFO_TOTAL_TIME, &seconds);
         verbosef("stream http=%ld curl=%d ms=%.0f", http, (int)code, seconds * 1000);
     }
-    if (hdrs) curl_slist_free_all(hdrs);
 
     if (total_bytes && content_length_ > 0) *total_bytes = (size_t)content_length_;
 

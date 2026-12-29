@@ -1,5 +1,6 @@
 // Run with python3 tests/login.py. Every transfer goes to a local HTTPS fixture.
 #include "api.hpp"
+#include "player.hpp"
 #include "util.hpp"
 #include <cassert>
 #include <cstdlib>
@@ -49,6 +50,27 @@ int main() {
             song.mid = "test_track";
             auto playback = api.songUrl(song, qqm::Quality::Standard);
             assert(playback.ok() && playback.url == "https://example.invalid/file?private=test_link");
+            assert(playback.alternate == "https://backup.invalid/file?private=test_link");
+            qqm::Player player;
+            assert(player.init(&http));
+            auto play = [&](const std::string &mid, const qqm::SongUrl &src, bool success) {
+                qqm::Song fixture;
+                fixture.mid = mid;
+                player.playUrl(src, fixture);
+                for (int tick = 0; tick < 500 && !player.hasError() &&
+                        player.state() != qqm::PlayState::Finished; ++tick) svcSleepThread(5000000);
+                assert(player.state() == (success ? qqm::PlayState::Finished : qqm::PlayState::Error));
+                if (!success) assert(player.error().find("404") != std::string::npos);
+            };
+            play("fallback", playback, true);
+            play("fallback", playback, true);
+            assert(player.currentIsCached());
+            playback.alternate.clear();
+            play("missing", playback, false);
+            playback.url = "https://backup.invalid/file?private=test_link";
+            play("primary", playback, true);
+            player.shutdown();
+            std::cout << "HTTP 404, alternate, cache and direct stream tests passed\n";
             for (const char *scenario : {"missing", "invalid", "top_error", "item_error", "empty", "http"}) {
                 song.mid = std::string("test_") + scenario;
                 playback = api.songUrl(song, qqm::Quality::Standard);
@@ -60,9 +82,14 @@ int main() {
             std::vector<qqm::Song> songs;
             std::vector<qqm::Playlist> playlists;
             assert(api.search("test_private_search", 1, 40, songs, error));
-            assert(api.myPlaylists(playlists, error) && playlists.size() == 1);
+            assert(api.myPlaylists(playlists, error) && playlists.size() == 10);
+            assert(playlists[1].dissid == "100" && playlists[1].song_count == 2);
+            assert(api.playlistSongs(playlists[0].dissid, songs, error) && songs.empty());
             assert(api.playlistSongs("test_playlist", songs, error) && songs.empty());
-            assert(!api.dailyRecommend(songs, error));
+            assert(!api.dailyRecommend(songs, error) && error.find("40000") != std::string::npos);
+            assert(api.dailyRecommend(songs, error) && songs.size() == 1);
+            assert(songs[0].media_mid == "test_media");
+            assert(api.songUrl(songs[0], qqm::Quality::High).ok());
             assert(qqm::setVerboseLog(false) && !qqm::verboseEnabled());
             qqm::verbosef("disabled_after");
         }

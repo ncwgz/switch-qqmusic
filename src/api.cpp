@@ -364,6 +364,7 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
     http_.setCookie("qm_keyst", mkey);
     http_.setCookie("musickey", mkey);
     http_.setCookie("musicid", std::to_string(mid));
+    http_.setCookie("encryptUin", j.str("req/data/encryptUin"));
     char gtk2[32];
     snprintf(gtk2, sizeof(gtk2), "%u", calcGtk(mkey));
     g_tk_ = gtk2;
@@ -474,7 +475,9 @@ Song QQMusicApi::parseSong(const std::string &frag) {
     JsonView j(frag);
     s.mid = j.str("mid");
     if (s.mid.empty()) s.mid = j.str("songmid");
-    s.media_mid = j.str("media_mid");
+    s.media_mid = j.str("file/media_mid");
+    if (s.media_mid.empty()) s.media_mid = j.str("file/0/media_mid");
+    if (s.media_mid.empty()) s.media_mid = j.str("media_mid");
     if (s.media_mid.empty()) s.media_mid = s.mid;
     s.name = j.str("name");
     if (s.name.empty()) s.name = j.str("title");
@@ -485,7 +488,7 @@ Song QQMusicApi::parseSong(const std::string &frag) {
     if (s.duration_ms == 0) s.duration_ms = numOrZero(j, "duration") * 1000;
     s.file_size = numOrZero(j, "file/size_128mp3");
 
-    // 无损判断：file.size_flac 或 size_hires 存在
+    s.has_lossless = j.num("file/size_flac") > 0 || j.num("file/size_hires") > 0;
     std::vector<std::string> files;
     if (j.array("file", files) && !files.empty()) {
         JsonView f(files[0]);
@@ -556,9 +559,9 @@ bool QQMusicApi::myPlaylists(std::vector<Playlist> &out, std::string &error) {
         return false;
     }
 
-    // 我喜欢：dissid 固定为本人的 uin
+    // Favorites use directory 201. A user ID is not a playlist ID.
     Playlist liked;
-    liked.dissid = uin;
+    liked.dissid = "0";
     liked.name = "我喜欢";
     liked.creator = "我";
     out.push_back(liked);
@@ -582,15 +585,33 @@ bool QQMusicApi::myPlaylists(std::vector<Playlist> &out, std::string &error) {
         for (auto &item : v) {
             JsonView p(item);
             Playlist pl;
-            pl.dissid = std::to_string((long long)p.num("dissid", 0));
-            if (pl.dissid == "0") pl.dissid = p.str("disstid");
-            pl.name = p.str("dissname");
-            pl.cover = p.str("logo");
+            for (auto key : {"tid", "dissid", "disstid", "id"}) {
+                const std::string id = p.str(key);
+                if (!id.empty() && id != "0" && id.find_first_not_of("0123456789") == std::string::npos) {
+                    pl.dissid = id;
+                    break;
+                }
+            }
+            for (auto key : {"title", "dissname", "name", "dirName"}) {
+                pl.name = p.str(key);
+                if (!pl.name.empty()) break;
+            }
+            for (auto key : {"picurl", "picUrl", "cover", "logo"}) {
+                pl.cover = p.str(key);
+                if (!pl.cover.empty()) break;
+            }
             pl.creator = p.str("nick");
-            pl.song_count = p.num("songnum", 0);
-            if (!pl.dissid.empty() && !pl.name.empty()) out.push_back(pl);
+            pl.song_count = p.num("songnum", p.num("songNum", p.num("song_cnt")));
+            if (p.num("dirid", p.num("dirId")) == 201) {
+                if (pl.dissid.empty()) pl.dissid = "0";
+                if (pl.name.empty()) pl.name = "我喜欢";
+                out.front() = pl;
+            } else if (!pl.dissid.empty() && !pl.name.empty()) {
+                out.push_back(pl);
+            }
         }
     }
+    verbosef("playlists visible=%zu including_favorites=1", out.size());
     logf("[api] myPlaylists -> %zu", out.size());
     return true;
 }
@@ -600,12 +621,18 @@ bool QQMusicApi::playlistSongs(const std::string &dissid, std::vector<Song> &out
     out.clear();
     error.clear();
 
+    std::string target;
+    if (dissid == "0") {
+        target = "\"disstid\":0,\"dirid\":201,\"orderlist\":true,";
+        const auto owner = http_.cookie("encryptUin");
+        if (!owner.empty()) target += "\"enc_host_uin\":" + jstr(owner) + ",";
+    } else {
+        target = "\"disstid\":" + jstr(dissid) + ",\"dirid\":0,";
+    }
     std::string body = "{\"comm\":" + commObject(true) +
                        ",\"req_1\":{\"module\":\"music.srfDissInfo.DissInfo\","
-                       "\"method\":\"CgiGetDiss\",\"param\":{"
-                       "\"disstid\":" +
-                       jstr(dissid) + ",\"dirid\":0,\"tag\":1,\"song_begin\":0,\"song_num\":100,"
-                       "\"userinfo\":1}}}";
+                       "\"method\":\"CgiGetDiss\",\"param\":{" + target +
+                       "\"tag\":true,\"song_begin\":0,\"song_num\":100,\"userinfo\":true}}}";
 
     HttpResult r = http_.postJson(requestUrl(), body, kReferer);
     traceReply("playlist_songs", r, "req_1", loggedIn());
@@ -639,8 +666,8 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
 
     std::string body = "{\"comm\":" + commObject(true) +
                        ",\"req_2\":{\"module\":\"music.recommend.RecommendFeed\","
-                       "\"method\":\"GetRecommendFeed\",\"param\":{\"direction\":0,"
-                       "\"page\":0,\"v_cache\":{}}}}";
+                       "\"method\":\"get_recommend_feed\",\"param\":{\"direction\":0,"
+                       "\"page\":1,\"s_num\":0,\"v_cache\":[]}}}";
 
     HttpResult r = http_.postJson(requestUrl(), body, kReferer);
     traceReply("recommend", r, "req_2", loggedIn());
@@ -649,6 +676,11 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
         return false;
     }
     JsonView root(r.body);
+    const auto code = statusField(root, "req_2/code");
+    if (code != "0" && code != "missing") {
+        error = "推荐接口返回 code=" + code;
+        return false;
+    }
     // 推荐流层级：req_2/data/v_shelf[] -> v_niche[] -> v_card[]
     std::vector<std::string> shelf;
     if (!root.array("req_2/data/v_shelf", shelf)) {
@@ -668,6 +700,15 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
             if (!nv.array("v_card", cards)) continue;
             for (auto &card : cards) {
                 Song sg = parseSong(card);
+                if (sg.mid.empty()) {
+                    const JsonView view(card);
+                    for (auto key : {"track", "song", "songInfo"}) {
+                        const auto nested = view.str(key);
+                        if (nested.empty()) continue;
+                        sg = parseSong(nested);
+                        if (!sg.mid.empty()) break;
+                    }
+                }
                 if (sg.mid.empty()) continue;
                 // 推荐流里混有歌单卡片，时长/歌手都空的是卡片不是歌
                 if (sg.duration_ms == 0 && sg.singer.empty()) continue;
@@ -675,6 +716,7 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
             }
         }
     }
+    if (out.empty()) error = "推荐列表中没有可显示的歌曲";
     verbosef("recommend shelves=%zu parsed=%zu", shelf.size(), out.size());
     logf("[api] dailyRecommend -> %zu", out.size());
     return !out.empty();
@@ -722,7 +764,7 @@ SongUrl QQMusicApi::songUrl(const Song &song, Quality quality) {
         std::string filename;
         switch (q) {
             case Quality::Lossless: filename = "F000" + md + ".flac"; break;
-            case Quality::High: filename = "M500" + md + ".mp3"; break;
+            case Quality::High: filename = "M800" + md + ".mp3"; break;
             default: filename = "M500" + md + ".mp3"; break;   // 128K 也走 MP3，避开 AAC 解码
         }
 
@@ -735,8 +777,8 @@ SongUrl QQMusicApi::songUrl(const Song &song, Quality quality) {
             jstr(uin) + ",\"loginflag\":1,\"platform\":\"20\",\"filename\":[" +
             jstr(filename) + "]}}}";
 
-        verbosef("vkey quality=%s media_id=%d identity=%d request_bytes=%zu", qualityName(q),
-                 (int)!song.media_mid.empty(), (int)(uin != "0"), body.size());
+        verbosef("vkey quality=%s distinct_media_id=%d identity=%d request_bytes=%zu", qualityName(q),
+                 (int)(md != song.mid), (int)(uin != "0"), body.size());
         HttpResult r = http_.postJson(requestUrl(), body, kReferer);
         traceReply("vkey", r, "req_1", loggedIn());
         if (!r.success()) {
@@ -779,8 +821,24 @@ SongUrl QQMusicApi::songUrl(const Song &song, Quality quality) {
             if (absolute) {
                 result.url = purl;
             } else {
-                if (!sip.empty() && sip.back() != '/') sip += "/";
-                result.url = sip + purl;
+                // Preserve the signed path. Only use alternate bases returned by QQ.
+                auto join = [&](std::string base) {
+                    while (!base.empty() && base.back() == '/') base.pop_back();
+                    return base + (purl.front() == '/' ? "" : "/") + purl;
+                };
+                result.url = join(sip);
+                for (int i = 1; i < 8; ++i) {
+                    const auto base = root.str("req_1/data/sip/" + std::to_string(i));
+                    if (base.empty()) break;
+                    if (!startsWith(base, "https://") || base.find_first_of("@?#") != std::string::npos)
+                        continue;
+                    auto candidate = join(base);
+                    if (candidate != result.url) {
+                        result.alternate = candidate;
+                        break;
+                    }
+                }
+                verbosef("vkey alternate=%d", (int)!result.alternate.empty());
             }
             result.bitrate = q == Quality::Lossless ? 999000
                              : q == Quality::High ? 320000

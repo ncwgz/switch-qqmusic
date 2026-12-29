@@ -55,6 +55,7 @@ struct SongUrl {
     int64_t size = 0;
     int result_code = 0;
     std::string error;
+    std::string alternate;  // Same authorized path on a second server from this response.
     bool ok() const { return !url.empty(); }
 };
 

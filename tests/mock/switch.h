@@ -37,3 +37,21 @@ inline Result audoutWaitPlayFinish(AudioOutBuffer **ab, u32 *count, u64 timeout)
     queued.erase(queued.begin());
     return 0;
 }
+
+// Playback integration tests run both workers with normal host scheduling.
+#include <thread>
+#include <chrono>
+struct Thread {
+    void (*entry)(void *);
+    void *data;
+    std::thread worker;
+};
+inline Result threadCreate(Thread *t, void (*fn)(void *), void *data, void *, size_t, int, int) {
+    t->entry = fn;
+    t->data = data;
+    return 0;
+}
+inline Result threadStart(Thread *t) { t->worker = std::thread(t->entry, t->data); return 0; }
+inline Result threadWaitForExit(Thread *t) { t->worker.join(); return 0; }
+inline Result threadClose(Thread *) { return 0; }
+inline void svcSleepThread(u64 ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }

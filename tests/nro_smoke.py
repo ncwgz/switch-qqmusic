@@ -1,0 +1,317 @@
+"""Headless ARM64 smoke tests. Requires unicorn, pyelftools and ffmpeg.
+Run from the project root with the NRO and its matching unstripped ELF.
+The ARM code comes from the NRO. The ELF supplies addresses and relocation metadata.
+No Horizon boot, live QQ connection, user cookies or real speakers.
+"""
+from pathlib import Path
+import array
+import hashlib
+import json
+import struct
+import subprocess
+from elftools.elf.elffile import ELFFile
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE, UC_HOOK_MEM_INVALID
+from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_PC, UC_ARM64_REG_LR, UC_ARM64_REG_SP
+
+BASE = 0x10000000
+END = 0x11000000
+BRIDGE = END + 4
+HEAP = 0x20000000
+STACK = 0x31000000
+
+
+class SwitchTest:
+    def __init__(self):
+        self.cpu = u = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        self.cursor = HEAP
+        self.sizes = {}
+        self.threads = {}
+        self.pending = []
+        self.buffers = []
+        self.pcm = bytearray()
+        self.transfers = []
+        self.events = []
+        self.fallback_success = False
+        self.symbols = {}
+        data = Path("switch-qqmusic.nro").read_bytes()
+        assert data[16:20] == b"NRO0"
+        print("NRO SHA256", hashlib.sha256(data).hexdigest())
+        image = bytearray(data[:struct.unpack_from("<I", data, 24)[0]])
+        with open("switch-qqmusic.elf", "rb") as src:
+            elf = ELFFile(src)
+            for segment in elf.iter_segments(type="PT_LOAD"):
+                start, n = segment["p_vaddr"], segment["p_filesz"]
+                skip = 0x100 if start == 0 else 0
+                assert image[start+skip:start+n] == segment.data()[skip:], "ELF differs from NRO"
+            for reloc in elf.get_section_by_name(".relr.dyn").iter_relocations():
+                off = reloc["r_offset"]
+                val, = struct.unpack_from("<Q", image, off)
+                struct.pack_into("<Q", image, off, BASE + val)
+            for sym in elf.get_section_by_name(".symtab").iter_symbols():
+                if sym["st_info"]["type"] == "STT_FUNC" and sym["st_value"]:
+                    self.symbols[sym.name] = BASE + sym["st_value"]
+        u.mem_map(BASE, 0x1000000)
+        u.mem_write(BASE, bytes(image))
+        u.mem_map(END, 4096)
+        u.mem_write(END, bytes.fromhex("c0035fd6") * 2)
+        u.mem_map(HEAP, 0x4000000)
+        u.mem_map(STACK - 0x800000, 0x800000)
+        u.hook_add(UC_HOOK_MEM_INVALID, self.fault)
+        self.stubs()
+        self.http = self.alloc(104)
+        self.call("_ZN3qqm10HttpClientC1", self.http, 0)
+        self.api = self.alloc(248)
+        self.call("_ZN3qqm10QQMusicApiC1", self.api, self.http)
+        self.string("123456", self.api + 112)
+        self.string("1234567", self.api + 176)
+        self.qword(self.api + 208, 123456)
+        self.string("test-session", self.api + 216)
+        self.player = self.alloc(768)
+        self.call("_ZN3qqm6PlayerC1", self.player)
+        assert self.call("_ZN3qqm6Player4init", self.player, 0) == 1
+
+    def fault(self, u, access, address, size, value, data):
+        print("Memory fault", hex(address), "PC", hex(self.pc()-BASE), "LR", hex(self.lr()-BASE))
+        return False
+
+    def alloc(self, n, alignment=16):
+        p = (self.cursor + alignment - 1) & -alignment
+        self.cursor = p + max(n, 16)
+        assert self.cursor < HEAP + 0x4000000
+        self.sizes[p] = n
+        return p
+
+    def qword(self, ptr, val=None):
+        if val is None:
+            return struct.unpack("<Q", self.cpu.mem_read(ptr, 8))[0]
+        self.cpu.mem_write(ptr, struct.pack("<Q", val))
+
+    def string(self, text="", ptr=None):
+        # devkitA64 libstdc++ string, including the 15-byte small-string case.
+        ptr = ptr or self.alloc(32)
+        data = text.encode()
+        dest = ptr + 16 if len(data) <= 15 else self.alloc(len(data)+1)
+        self.qword(ptr, dest)
+        self.qword(ptr+8, len(data))
+        if dest != ptr + 16:
+            self.qword(ptr+16, len(data))
+        self.cpu.mem_write(dest, data + b"\0")
+        return ptr
+
+    def read_string(self, ptr):
+        n = self.qword(ptr+8)
+        assert n < 2000000
+        return bytes(self.cpu.mem_read(self.qword(ptr), n)).decode()
+
+    def pc(self):
+        return self.cpu.reg_read(UC_ARM64_REG_PC)
+
+    def lr(self):
+        return self.cpu.reg_read(UC_ARM64_REG_LR)
+
+    def x(self, index):
+        return self.cpu.reg_read(UC_ARM64_REG_X0+index)
+
+    def args(self, *values):
+        for i, v in enumerate(values):
+            self.cpu.reg_write(UC_ARM64_REG_X0+i, v)
+
+    def address(self, name):
+        if name in self.symbols:
+            return self.symbols[name]
+        matches = {v for k,v in self.symbols.items() if k.startswith(name) and "." not in k}
+        assert len(matches) == 1, (name, matches)
+        return matches.pop()
+
+    def hook(self, name, fn):
+        addr = name if isinstance(name, int) else self.address(name)
+
+        def invoke(u, pc, size, data):
+            ret = fn()
+            if ret is not None:
+                self.args(ret)
+                u.reg_write(UC_ARM64_REG_PC, self.lr())
+        self.cpu.hook_add(UC_HOOK_CODE, invoke, begin=addr, end=addr)
+
+    def call(self, name, *values, result=0):
+        self.args(*values)
+        self.cpu.reg_write(UC_ARM64_REG_X0 + 8, result)
+        self.cpu.reg_write(UC_ARM64_REG_SP, STACK - 0x100)
+        self.cpu.reg_write(UC_ARM64_REG_LR, END)
+        try:
+            self.cpu.emu_start(self.address(name), END, timeout=15000000, count=150000000)
+            assert self.pc() == END, "emulation timeout"
+        except Exception:
+            print("Failure in", name, "PC", hex(self.pc()-BASE), "LR", hex(self.lr()-BASE))
+            raise
+        return self.x(0)
+
+    def enter(self, target, args, result):
+        self.pending.append((self.lr(), result))
+        self.args(*args)
+        self.cpu.reg_write(UC_ARM64_REG_LR, BRIDGE)
+        self.cpu.reg_write(UC_ARM64_REG_PC, target)
+
+    def resume(self):
+        pc, value = self.pending.pop()
+        self.cpu.reg_write(UC_ARM64_REG_LR, pc)
+        return value
+
+    def create(self):
+        self.threads[self.x(0)] = (self.x(1), self.x(2))
+        return 0
+
+    def launch(self):
+        fn, arg = self.threads[self.x(0)]
+        self.enter(fn, [arg], 0)
+
+    def append(self):
+        desc = self.x(0)
+        assert desc not in self.buffers and len(self.buffers) < 4
+        self.buffers.append(desc)
+        address, capacity, size = struct.unpack("<QQQ", self.cpu.mem_read(desc+8, 24))
+        assert address % 4096 == 0 and 0 < size <= capacity == 4096
+        self.pcm.extend(self.cpu.mem_read(address, size))
+        return 0
+
+    def release(self):
+        self.qword(self.x(0), self.buffers.pop(0))
+        self.cpu.mem_write(self.x(1), struct.pack("<I", 1))
+        return 0
+
+    def post(self):
+        self.request = json.loads(self.read_string(self.x(2)))
+        r = self.x(8)
+        self.qword(r, 200)
+        self.string(json.dumps(self.response), r+24)
+        self.string("", r+56)
+        self.string("", r+88)
+        return 0
+
+    def stream(self):
+        self.transfers.append(("stream", self.read_string(self.x(1))))
+        ptr = self.alloc(len(self.payload))
+        self.cpu.mem_write(ptr, self.payload)
+        self.qword(self.x(6), len(self.payload))
+        self.enter(self.x(2), [ptr, len(self.payload), self.x(3)], int(self.success))
+
+    def download(self):
+        self.transfers.append(("download", self.read_string(self.x(1))))
+        if not self.fallback_success:
+            return 0
+        buf = self.alloc(len(self.tone))
+        self.cpu.mem_write(buf, self.tone)
+        for i, ptr in enumerate([buf, buf + len(self.tone), buf + len(self.tone)]):
+            self.qword(self.x(2) + i*8, ptr)
+        return 1
+
+    def realloc(self):
+        old, n = self.x(0), self.x(1)
+        p = self.alloc(n)
+        if old:
+            self.cpu.mem_write(p, bytes(self.cpu.mem_read(old, min(n, self.sizes[old]))))
+        return p
+
+    def log(self):
+        self.events.append(bytes(self.cpu.mem_read(self.x(0), 144)).split(b"\0")[0].decode())
+        return 0
+
+    def stubs(self):
+        self.hook(BRIDGE, self.resume)
+        self.hook("malloc", lambda: self.alloc(self.x(0)))
+        self.hook("calloc", lambda: self.alloc(self.x(0)*self.x(1)))
+        self.hook("realloc", self.realloc)
+        self.hook("aligned_alloc", lambda: self.alloc(self.x(1), self.x(0)))
+        reent = self.alloc(4096)
+        self.hook("__getreent", lambda: reent)
+        self.hook("curl_easy_init", lambda: self.alloc(16))
+        self.hook("_ZN3qqm4logf", self.log)
+        self.hook("_ZN3qqm10HttpClient8postJson", self.post)
+        self.hook("_ZN3qqm10HttpClient14downloadStream", self.stream)
+        self.hook("_ZN3qqm10HttpClient8downloadE", self.download)
+        self.qr4 = "_ZNK3qqm10HttpClient10lastStatusEv" in self.symbols
+        if self.qr4:
+            self.hook("_ZNK3qqm10HttpClient10lastStatusEv", lambda: 200 if self.success else 404)
+        self.hook("threadCreate", self.create)
+        self.hook("threadStart", self.launch)
+        self.hook("audoutAppendAudioOutBuffer", self.append)
+        self.hook("audoutWaitPlayFinish", self.release)
+        self.hook("audoutGetSampleRate", lambda: 48000)
+        self.hook("audoutGetChannelCount", lambda: 2)
+        self.hook("audoutGetPcmFormat", lambda: 2)
+        self.hook("audoutGetDeviceState", lambda: 1)
+        self.hook("stat", lambda: -1)
+        self.hook("rename", lambda: -1)
+        for name in ("free", "mkdir", "fopen", "unlink", "threadClose", "threadWaitForExit",
+                     "mutexLock", "mutexUnlock", "audoutInitialize", "audoutStartAudioOut",
+                     "_ZN3qqm8verbosef", "_ZN3qqm14verboseEnabled"):
+            self.hook(name, lambda: 0)
+
+    def playlists(self, items):
+        self.response = {"code": 0, "req_1": {"code": 0, "data": {"v_playlist": items}}}
+        vector = self.alloc(24)
+        assert self.call("_ZN3qqm10QQMusicApi11myPlaylists", self.api, vector, self.string())
+        return (self.qword(vector+8) - self.qword(vector)) // 136
+
+    def run(self):
+        count = self.playlists([{"tid": i+100, "title": "Test"} for i in range(9)])
+        print("Playlists (9 synthetic items plus local favorites):", count)
+        assert count == (10 if self.qr4 else 1)
+        self.response = {"code": 0, "req_2": {"code": 40000}}
+        error = self.string()
+        assert not self.call("_ZN3qqm10QQMusicApi14dailyRecommend", self.api, self.alloc(24), error)
+        print("Recommendation 40000:", self.read_string(error))
+        if self.qr4:
+            assert self.request["req_2"]["method"] == "get_recommend_feed"
+            assert "40000" in self.read_string(error)
+            shelf = {"v_niche": [{"v_card": [{"track": {"mid": "track", "interval": 2}}]}]}
+            self.response = {"code": 0, "req_2": {"code": 0, "data": {"v_shelf": [shelf]}}}
+            vec = self.alloc(24)
+            assert self.call("_ZN3qqm10QQMusicApi14dailyRecommend", self.api, vec, error)
+            assert self.qword(vec+8) - self.qword(vec) == 216
+            print("Synthetic recommendation parsed: 1")
+        song = self.alloc(216)
+        self.call("_ZN3qqm10QQMusicApi9parseSong", self.string(json.dumps({
+            "mid": "test-song", "name": "Fixture", "file": {"media_mid": "test-file"}})), result=song)
+        print("Parsed media field:", self.read_string(song+32))
+        self.response = {"code": 0, "req_1": {"code": 0, "data": {
+            "sip": ["https://one.invalid/", "https://two.invalid/"],
+            "midurlinfo": [{"result": 0, "purl": "fixture.mp3"}]}}}
+        result = self.alloc(512)
+        self.call("_ZN3qqm10QQMusicApi7songUrl", self.api, song, 2, result=result)
+        print("Request filename:", self.request["req_1"]["param"]["filename"])
+        assert self.request["req_1"]["param"]["filename"] == [
+            "M500test-file.mp3" if self.qr4 else "M500test-song.mp3"]
+        assert self.read_string(result) == "https://one.invalid/fixture.mp3"
+        self.payload = b"x"*64
+        self.success = False
+        self.call("_ZN3qqm6Player7playUrl", self.player, result, song)
+        print("Failed stream, 64-byte error body:", self.transfers, self.read_string(self.player+656))
+        assert self.qword(self.player+720) & 0xffffffff == 5 and not self.pcm
+        assert self.transfers[1][1] == ("https://two.invalid/fixture.mp3" if self.qr4 else self.transfers[0][1])
+        self.tone = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
+            "-ac", "2", "-b:a", "128k", "-f", "mp3", "pipe:1"])
+        if self.qr4:
+            self.fallback_success = True
+            self.call("_ZN3qqm6Player7playUrl", self.player, result, song)
+            assert self.qword(self.player+720) & 0xffffffff == 4
+            assert self.transfers[3] == ("download", "https://two.invalid/fixture.mp3")
+            assert 95000 < len(self.pcm)//4 < 100000 and not self.buffers
+            print("PASS: 404 followed by successful alternate:", len(self.pcm)//4, "frames")
+            self.pcm.clear()
+            self.fallback_success = False
+        self.payload = self.tone
+        self.success = True
+        self.call("_ZN3qqm6Player7playUrl", self.player, result, song)
+        pcm = array.array('h', self.pcm)[::2]
+        print("Direct stream audio frames:", len(pcm))
+        assert self.qword(self.player+720) & 0xffffffff == 4
+        assert not self.buffers and 95000 < len(pcm) < 100000 and max(pcm) > 500
+        crossings = sum(a <= 0 < b for a,b in zip(pcm, pcm[1:]))
+        assert 860 < crossings < 940, crossings
+        print("PASS: NRO produced stereo PCM and reached Finished.")
+
+
+if __name__ == "__main__":
+    SwitchTest().run()

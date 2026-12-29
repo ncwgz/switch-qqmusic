@@ -1,0 +1,22 @@
+# Offline playback checks
+
+Run these from the repository root. All HTTP inputs are synthetic. The MP3 is a generated two-second 440 Hz tone. No QQ account, songs, console keys or Switch firmware are required.
+
+## NRO on an emulated CPU
+
+Build with devkitA64 and keep the matching unstripped ELF beside the NRO. With Python 3, Unicorn 2.1.4, pyelftools 0.33 and FFmpeg installed, run `python3 tests/nro_smoke.py`.
+
+The test compares loadable ELF segments with the NRO after the header, applies RELR relocations, and executes the NRO's AArch64 functions in Unicorn. It covers selected API, playlist, player, stream, decoding, resampling and audio queue paths. The fixture uses the C++ object layout of these devkitA64 builds. Check offsets against ELF debug information if the compiler or object layout changes.
+
+The harness supplies memory, simulated HTTP responses, simplified file operations, and an audio buffer sink. Workers run synchronously. It does not boot Horizon, launch hbmenu, display the UI, or produce physical sound.
+
+## Host integration
+
+Run `python3 tests/login.py` with g++, libcurl development headers, OpenSSL and FFmpeg. This compiles the C++ sources for Linux and routes libcurl requests to a local TLS fixture. This test includes real worker threads, a temporary cache, synthetic login, a primary 404 followed by a working alternate, a missing alternate, and direct streaming. It checks that no cookies reach the simulated media hosts and that diagnostic output omits private test values.
+
+## Audio queue
+
+```sh
+g++ -std=c++17 -Itests/mock -Isrc tests/audio.cpp src/audio_out.cpp src/util.cpp -o /tmp/qqm-audio-test
+/tmp/qqm-audio-test
+```

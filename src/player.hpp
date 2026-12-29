@@ -30,7 +30,7 @@ public:
     void shutdown();
 
     // 播放一条音频：url 可为 http(s) 直链或 sdmc:/ 本地文件
-    void playUrl(const std::string &url, const Song &song);
+    void playUrl(const SongUrl &source, const Song &song);
     void playFile(const std::string &path, const Song &song);
 
     void togglePause();
@@ -61,9 +61,9 @@ public:
     bool takeCacheEvent(std::string &path, std::string &ext);
 
 private:
-    void startThread(const std::string &url, bool is_file, const Song &song);
+    void startThread(const std::string &url, bool is_file, const Song &song, const std::string &alternate = "");
     void stopThread();
-    void threadMain(std::string url, bool is_file, Song song);
+    void threadMain(std::string url, bool is_file, Song song, const std::string &alternate);
     // 解码循环：is_stream 时 src 负责供数，读不到数据说明断流
     void decodeAndPlay(Decoder *dec, const Song &song, bool is_stream, StreamSource *src);
     void runBytes(std::vector<unsigned char> bytes, const Song &song);
@@ -74,6 +74,7 @@ private:
         std::string url;
         bool is_file;
         Song song;
+        std::string alternate;
     };
     static void threadEntry(void *arg);
 

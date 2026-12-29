@@ -487,7 +487,7 @@ void Ui::pollAsync() {
             if (async_.ok && async_.url.ok()) {
                 lyric_mid_.clear();
                 lyric_ = LyricDoc();
-                player_.playUrl(async_.url.url, async_.url_song);
+                player_.playUrl(async_.url, async_.url_song);
                 screen_ = Screen::NowPlaying;
                 doLoadLyric(async_.url_song.mid);
                 setStatus("正在缓冲…", 20.0);
