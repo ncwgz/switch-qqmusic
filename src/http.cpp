@@ -25,13 +25,16 @@ std::string lowerCopy(const std::string &s) {
     return r;
 }
 
+void configureTls(CURL *curl) {
+    curl_easy_setopt(curl, CURLOPT_CAINFO, kCaPath);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+}
+
 } // namespace
 
 HttpClient::HttpClient() {
     curl_ = curl_easy_init();
-    struct stat st {};
-    has_ca_ = stat(kCaPath, &st) == 0;
-    if (!has_ca_) logf("[http] %s 缺失，降级为不校验 TLS", kCaPath);
 }
 
 HttpClient::~HttpClient() {
@@ -50,14 +53,7 @@ void HttpClient::prepare(const std::string &url, const std::string &referer) {
     curl_easy_setopt(curl_, CURLOPT_ACCEPT_ENCODING, "");   // 让 curl 自己解 gzip/deflate
     if (!referer.empty()) curl_easy_setopt(curl_, CURLOPT_REFERER, referer.c_str());
 
-    if (has_ca_) {
-        curl_easy_setopt(curl_, CURLOPT_CAINFO, kCaPath);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, 2L);
-    } else {
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, 0L);
-    }
+    configureTls(curl_);
 }
 
 size_t HttpClient::writeToString(char *ptr, size_t size, size_t nmemb, void *ud) {
@@ -209,16 +205,7 @@ static HttpResult perform(CURL *curl, const std::string &url,
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     if (!referer.empty()) curl_easy_setopt(curl, CURLOPT_REFERER, referer.c_str());
 
-    struct stat st {};
-    bool has_ca = stat(kCaPath, &st) == 0;
-    if (has_ca) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO, kCaPath);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    } else {
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    }
+    configureTls(curl);
 
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &HttpClient::writeToString);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &result.body);
@@ -274,16 +261,7 @@ bool HttpClient::download(const std::string &url, std::vector<unsigned char> &ou
     curl_easy_setopt(curl_, CURLOPT_TCP_KEEPALIVE, 1L);
     if (!referer.empty()) curl_easy_setopt(curl_, CURLOPT_REFERER, referer.c_str());
 
-    struct stat st {};
-    bool has_ca = stat(kCaPath, &st) == 0;
-    if (has_ca) {
-        curl_easy_setopt(curl_, CURLOPT_CAINFO, kCaPath);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, 2L);
-    } else {
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, 0L);
-    }
+    configureTls(curl_);
 
     curl_easy_setopt(curl_, CURLOPT_WRITEFUNCTION, &HttpClient::writeToVector);
     curl_easy_setopt(curl_, CURLOPT_WRITEDATA, &out);
@@ -349,16 +327,7 @@ bool HttpClient::downloadStream(const std::string &url, StreamWriteFn fn, void *
     curl_easy_setopt(curl_, CURLOPT_TCP_KEEPALIVE, 1L);
     if (!referer.empty()) curl_easy_setopt(curl_, CURLOPT_REFERER, referer.c_str());
 
-    struct stat st {};
-    bool has_ca = stat(kCaPath, &st) == 0;
-    if (has_ca) {
-        curl_easy_setopt(curl_, CURLOPT_CAINFO, kCaPath);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, 2L);
-    } else {
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, 0L);
-    }
+    configureTls(curl_);
 
     StreamSink sink{fn, ud};
     curl_easy_setopt(curl_, CURLOPT_WRITEFUNCTION, &streamWriteTrampoline);

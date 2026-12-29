@@ -214,7 +214,7 @@ void Player::threadEntry(void *arg) {
 }
 
 void Player::threadMain(std::string url, bool is_file, Song song) {
-    logf("[player] start %s: %s", is_file ? "file" : "url", url.c_str());
+    logf("[player] start %s", is_file ? "file" : "url");
 
     if (is_file) {
         std::vector<unsigned char> bytes;
@@ -359,6 +359,7 @@ void Player::runBytes(std::vector<unsigned char> bytes, const Song &song) {
 }
 
 void Player::decodeAndPlay(Decoder *dec, const Song &song, bool is_stream, StreamSource *src) {
+    if (!audio_.ready()) { fail("音频设备未就绪"); return; }
     src_rate_ = dec->sourceRate();
     if (dec->durationMs() > 0) {
         dur_ms_ = dec->durationMs();
@@ -408,7 +409,10 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, bool is_stream, Strea
         while (offset < produced && !cancel_.load()) {
             size_t chunk = std::min<size_t>(1024, produced - offset);
             if (!audio_.waitForBuffer(60)) continue;
-            audio_.submit(out.data() + offset * 2, chunk);
+            if (!audio_.submit(out.data() + offset * 2, chunk)) {
+                fail("音频输出失败");
+                return;
+            }
             offset += chunk;
 
             int64_t advanced = (int64_t)((double)chunk * 1000.0 / (double)AudioOut::kSampleRate);
@@ -424,7 +428,7 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, bool is_stream, Strea
 
     for (int i = 0; i < 100 && !cancel_.load(); ++i) {
         if (audio_.queuedBuffers() <= 0) break;
-        audio_.waitForBuffer(50);
+        audio_.waitForRelease(50);
     }
 
     if (!cancel_.load() && state_.load() != PlayState::Error) {

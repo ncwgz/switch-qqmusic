@@ -120,19 +120,33 @@ uint32_t calcGtk(const std::string &skey) {
     return hash & 0x7FFFFFFF;
 }
 
-// 把响应体压成一行可读片段，用于把"到底回了个啥"直接显示在界面
-static std::string snippet(const std::string &in, size_t maxlen = 90) {
-    std::string out;
-    for (size_t i = 0; i < in.size() && out.size() < maxlen; ++i) {
-        unsigned char c = (unsigned char)in[i];
-        if (c < 0x20 || c == 0x7f) {
-            out += ' ';
-        } else {
-            out += (char)c;
+// Read the three quoted arguments needed for QR status and the confirmation URL.
+// Ignore later fields (which may include a display name). Never evaluate JavaScript.
+static std::vector<std::string> parseFields(const std::string &body) {
+    const std::string prefix = "ptuiCB(";
+    size_t pos = body.find_first_not_of(" \r\n\t");
+    if (pos == std::string::npos || body.compare(pos, prefix.size(), prefix) != 0) return {};
+    pos += prefix.size();
+    std::vector<std::string> fields;
+    while (fields.size() < 3) {
+        pos = body.find_first_not_of(" \r\n\t", pos);
+        if (pos == std::string::npos || (body[pos] != '\'' && body[pos] != '"')) return {};
+        const char quote = body[pos++];
+        std::string value;
+        while (pos < body.size() && body[pos] != quote) {
+            if (body[pos] == '\\' && ++pos == body.size()) return {};
+            value += body[pos++];
         }
+        if (pos == body.size()) return {};
+        fields.push_back(value);
+        pos = body.find_first_not_of(" \r\n\t", pos + 1);
+        if (pos == std::string::npos) return {};
+        if (fields.size() == 3 && body[pos] == ')') break;
+        if (body[pos++] != ',') return {};
     }
-    while (!out.empty() && out.back() == ' ') out.pop_back();
-    return out;
+    if (fields[0].empty() || fields[0].size() > 6 ||
+        fields[0].find_first_not_of("0123456789") != std::string::npos) return {};
+    return fields;
 }
 
 // 伪 uuid，graph 授权接口只要个唯一串
@@ -168,28 +182,6 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
     const std::string url_min = base;
 
     std::vector<std::string> fields;
-    std::string last_body;
-
-    // 解析 ptuiCB('66',...) —— 单引号/双引号都吃
-    auto parseFields = [](const std::string &body) {
-        std::vector<std::string> out;
-        std::string cur;
-        bool in_quote = false;
-        char delim = 0;
-        for (size_t i = 0; i < body.size(); ++i) {
-            char c = body[i];
-            if (delim == 0 && (c == '\'' || c == '"')) delim = c;
-            if (c != delim) continue;
-            if (!in_quote) {
-                in_quote = true;
-                cur.clear();
-            } else {
-                in_quote = false;
-                out.push_back(cur);
-            }
-        }
-        return out;
-    };
     auto knownCode = [](const std::string &c) {
         return c == "66" || c == "67" || c == "65" || c == "0";
     };
@@ -198,19 +190,14 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
         const std::string &u = attempt == 0 ? url_full : url_min;
         logf("[api] ptqrlogin 第 %d 次（%s参数）", attempt + 1, attempt == 0 ? "完整" : "最小");
         HttpResult r = http_.get(u, "https://xui.ptlogin2.qq.com/");
-        last_body = r.body;
         if (!r.success()) {
-            logf("[api] ptqrlogin http=%ld err=%s body=%s", r.status, r.error.c_str(),
-                 snippet(r.body, 200).c_str());
-            if (err) {
-                *err = "轮询失败 http=" + std::to_string(r.status) + " " + r.error;
-                if (!r.body.empty()) *err += " 响应:" + snippet(r.body);
-            }
+            logf("[api] ptqrlogin http=%ld", r.status);
+            if (err) *err = "轮询失败 http=" + std::to_string(r.status) + " " + r.error;
             if (attempt == 0) continue;
             return 0;
         }
         fields = parseFields(r.body);
-        logf("[api] ptqrlogin body=%.200s", r.body.c_str());
+        if (err) err->clear();
         if (!fields.empty() && knownCode(fields[0])) break;   // 拿到可用状态码
         if (attempt == 0) {
             logf("[api] 完整参数没拿到可用状态码，改用最小参数重试");
@@ -219,27 +206,23 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
     }
 
     if (fields.empty()) {
-        if (err) *err = "响应无法解析：" + snippet(last_body);
+        if (err) *err = "二维码响应无法解析，请按 Y 刷新";
         return 0;
     }
     const std::string code = fields[0];
     logf("[api] ptqrlogin code=%s", code.c_str());
-    if (code.empty()) {
-        if (err) *err = "状态码为空：" + snippet(last_body);
-        return 0;
-    }
     if (code == "66") return 0;   // 没扫
     if (code == "67") return 1;   // 扫了，等手机点确认
     if (code == "65") return 3;   // 过期
     if (code != "0") {
-        if (err) *err = "登录失败 code=" + code + " " + snippet(last_body);
+        if (err) *err = "登录失败 code=" + code;
         return 0;
     }
 
     std::string arg = fields.size() > 2 ? fields[2] : "";
     std::string uin = queryParam(arg, "uin");
     std::string sigx = queryParam(arg, "ptsigx");
-    logf("[api] 已确认 uin=%s sigx=%s", uin.c_str(), sigx.empty() ? "-" : "ok");
+
     if (uin.empty() || sigx.empty()) {
         if (err) *err = "回调缺 uin/ptsigx";
         return 0;
@@ -275,7 +258,7 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
     HttpResult r3 = http_.postFormNoRedirect("https://graph.qq.com/oauth2.0/authorize", form,
                                              "https://xui.ptlogin2.qq.com/");
     std::string code2 = queryParam(r3.location, "code");
-    logf("[api] authorize http=%ld loc=%.160s", r3.status, r3.location.c_str());
+    logf("[api] authorize http=%ld code=%s", r3.status, code2.empty() ? "-" : "ok");
     if (code2.empty()) {
         if (err) *err = "授权没给 code（http=" + std::to_string(r3.status) + "）";
         return 0;
@@ -290,11 +273,10 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
     long long ridx = (long long)j.num("req/code", -1);
     long long mid = (long long)j.num("req/data/musicid", 0);
     std::string mkey = j.str("req/data/musickey");
-    logf("[api] QQLogin req.code=%lld musicid=%lld musickey=%s", ridx, mid,
+    logf("[api] QQLogin req.code=%lld musickey=%s", ridx,
          mkey.empty() ? "-" : "ok");
     if (mkey.empty() || mid <= 0) {
         if (err) *err = "QQLogin 没给 musickey（code=" + std::to_string(ridx) + "）";
-        logf("[api] QQLogin body=%.300s", r4.body.c_str());
         return 0;
     }
 
@@ -309,12 +291,13 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
     snprintf(gtk2, sizeof(gtk2), "%u", calcGtk(mkey));
     g_tk_ = gtk2;
     http_.setCookie("g_tk", g_tk_);
-    logf("[api] 登录完成 musicid=%lld", mid);
+    logf("[api] 登录完成");
     return 2;
 }
 
 bool QQMusicApi::loggedIn() const {
-    if (musicid_ > 0 && !musickey_.empty()) return true;   // 拿到 musickey 才算真登录
+    if (musicid_ > 0 && !musickey_.empty()) return true;
+    if (uin_.empty() || uin_ == "0") return false;
     return !http_.cookie("qm_keyst").empty() || !http_.cookie("qqmusic_key").empty();
 }
 
@@ -323,13 +306,7 @@ void QQMusicApi::logout() {
     p_skey_.clear();
     musicid_ = 0;
     g_tk_.clear();
-    http_.dropCookie("musickey");
-    http_.dropCookie("musicid");
-    http_.dropCookie("g_tk");
-    http_.dropCookie("qm_keyst");
-    http_.dropCookie("qqmusic_key");
-    http_.dropCookie("p_skey");
-    http_.dropCookie("skey");
+    http_.clearCookies();
     uin_.clear();
     nickname_.clear();
 }
@@ -345,6 +322,7 @@ std::string QQMusicApi::uinFromCookie() const {
 }
 
 void QQMusicApi::loadSession(const std::string &cookies_path) {
+    logout();
     http_.loadCookies(cookies_path);
     uin_ = uinFromCookie();
     g_tk_ = http_.cookie("g_tk");
@@ -364,7 +342,7 @@ void QQMusicApi::loadSession(const std::string &cookies_path) {
         musicid_ = atoll(http_.cookie("musicid").c_str());
         if (musicid_ > 0) uin_ = std::to_string(musicid_);
     }
-    logf("[api] session: uin=%s musicid=%lld musickey=%s loggedIn=%d", uin_.c_str(), musicid_,
+    logf("[api] session: identity=%s musickey=%s loggedIn=%d", uin_.empty() ? "-" : "ok",
          musickey_.empty() ? "-" : "ok", (int)loggedIn());
 }
 
@@ -696,7 +674,6 @@ SongUrl QQMusicApi::songUrl(const Song &song, Quality quality) {
                                                   : 128000;
             result.format = qualityName(q);
             result.size = song.file_size;
-            logf("[api] url: %s", result.url.c_str());
             return result;
         }
 

@@ -69,7 +69,7 @@ void StreamSource::setError(const std::string &e) {
 }
 
 void StreamSource::run() {
-    logf("[stream] 开始拉流 %s", url_.c_str());
+    logf("[stream] 开始拉流");
 
     auto sink = [](const char *data, size_t bytes, void *ud) -> size_t {
         return static_cast<StreamSource *>(ud)->onData(data, bytes);

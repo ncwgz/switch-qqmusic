@@ -50,6 +50,7 @@ public:
     // Cookie 罐
     std::string cookie(const std::string &name) const;
     void setCookie(const std::string &name, const std::string &value);
+    void clearCookies() { cookies_.clear(); }
     void dropCookie(const std::string &name);
     std::string cookieHeader() const;
     const std::map<std::string, std::string> &cookies() const { return cookies_; }
@@ -64,7 +65,6 @@ private:
     CURL *curl_ = nullptr;
     long content_length_ = 0;   // 最近一次响应头里的 Content-Length
     std::map<std::string, std::string> cookies_;
-    bool has_ca_ = false;
 
 public:
     std::string last_location_; // 最近一次响应头里的 Location

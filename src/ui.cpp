@@ -935,7 +935,7 @@ void Ui::frame() {
     addCacheFromPlayer();
     covers_.pump();
 
-    if (screen_ == Screen::Login && qr_state_ != 2 && !busy_ && nowSeconds() >= qr_next_poll_)
+    if (screen_ == Screen::Login && qr_state_ < 2 && !busy_ && nowSeconds() >= qr_next_poll_)
         doPollLogin();
 
     // 首页第一次进来就把推荐拉起来
@@ -1484,7 +1484,7 @@ void Ui::drawLogin() {
         "3  手机上点“确认登录”，Switch 会自动跳回首页",
         "",
         "登录后 cookie 存在 sdmc:/switch/qqmusic/cookies.txt，下次免登录",
-        "备用登录：把 qm_keyst 写进 cookies.txt 后到设置页点“重新加载”",
+        "请使用手机 QQ 扫码，单独的 qm_keyst 不含账号信息",
     };
     int sy = 320;
     for (const char *s : steps) {
@@ -1513,7 +1513,7 @@ void Ui::drawSettings() {
     std::vector<Item> items;
     items.push_back({"账号", api_.loggedIn() ? "已登录（A 退出登录）" : "未登录（A 扫码登录）"});
     items.push_back({"音质", qualityLabel(player_.quality()) + "（三档都走 MP3/FLAC 直链）"});
-    items.push_back({"重新加载 cookies.txt", "手填 qm_keyst 的兜底通道"});
+    items.push_back({"重新加载 cookies.txt", "重新读取已保存的登录信息"});
     items.push_back({"刷新封面缓存", "清掉内存里的封面纹理"});
     items.push_back({"日志位置", "sdmc:/switch/qqmusic/logs/app.log"});
     items.push_back({"存储信息", "缓存与 SD 剩余空间"});
