@@ -11,6 +11,9 @@ namespace qqm {
 namespace {
 std::mutex g_log_mutex;
 FILE *g_log_file = nullptr;
+FILE *g_verbose = nullptr;
+double g_verbose_start = 0;
+constexpr long kVerboseLimit = 512 * 1024;
 } // namespace
 
 double nowSeconds() {
@@ -27,6 +30,51 @@ void logInit() {
         fprintf(g_log_file, "\n===== boot %.3f =====\n", nowSeconds());
         fflush(g_log_file);
     }
+}
+
+bool verboseEnabled() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    return g_verbose != nullptr;
+}
+
+bool setVerboseLog(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (enabled == (g_verbose != nullptr)) return true;
+    if (!enabled) {
+        const int rc = fclose(g_verbose);
+        g_verbose = nullptr;
+        return rc == 0;
+    }
+    // A new capture contains no lines from the normal app log or previous runs.
+    g_verbose = fopen("sdmc:/switch/qqmusic/logs/verbose.log", "wb");
+    if (!g_verbose) return false;
+    g_verbose_start = nowSeconds();
+    if (fprintf(g_verbose, "switch-qqmusic 0.4.1-qr3 | elapsed ms | diagnostic capture\n") < 0 ||
+        fflush(g_verbose) != 0) {
+        fclose(g_verbose);
+        g_verbose = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void verbosef(const char *fmt, ...) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (!g_verbose) return;
+    char line[384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    const long pos = ftell(g_verbose);
+    if (pos < 0 || pos >= kVerboseLimit - 512) {
+        fputs("capture stopped: size limit or storage error\n", g_verbose);
+    } else if (fprintf(g_verbose, "[+%.0f] %s\n", (nowSeconds() - g_verbose_start) * 1000, line) >= 0 &&
+               fflush(g_verbose) == 0) {
+        return;
+    }
+    fclose(g_verbose);
+    g_verbose = nullptr;
 }
 
 void logf(const char *fmt, ...) {

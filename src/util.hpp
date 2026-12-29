@@ -12,6 +12,10 @@ double nowSeconds();
 
 // ---- 日志 ----
 void logInit();
+bool setVerboseLog(bool enabled);
+bool verboseEnabled();
+// Shareable diagnostics only. Never pass identifiers, URLs, headers, bodies or arbitrary messages.
+void verbosef(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void logf(const char *fmt, ...);
 
 // ---- 字符串 ----

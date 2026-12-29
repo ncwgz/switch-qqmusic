@@ -439,7 +439,7 @@ void Ui::pollAsync() {
                 rec_cursor_ = 0;
                 setStatus("每日推荐 " + std::to_string(recommend_.size()) + " 首");
             } else {
-                setStatus(async_.error.empty() ? "推荐加载失败（可能未登录）" : async_.error);
+                setStatus(async_.error.empty() ? "推荐加载失败" : async_.error);
             }
             break;
 
@@ -792,7 +792,7 @@ void Ui::handleInput() {
         }
         case Screen::Settings: {
             if (go_up && settings_cursor_ > 0) --settings_cursor_;
-            if (go_dn && settings_cursor_ + 1 < 7) ++settings_cursor_;
+            if (go_dn && settings_cursor_ + 1 < 8) ++settings_cursor_;
             if (go_up || go_dn) last_repeat_tick_ = now;
             if (go_lt) nav_focus_ = true;
             if (down & HidNpadButton_A) {
@@ -842,7 +842,18 @@ void Ui::handleInput() {
                                   sizeText(cache_.totalBytes()));
                         break;
                     }
-                    case 6: quit_ = true; break;
+                    case 6: {
+                        bool enable = !verboseEnabled();
+                        if (!setVerboseLog(enable)) {
+                            setStatus("日志写入失败，请检查 SD 卡");
+                            break;
+                        }
+                        verbosef("session logged_in=%d", (int)api_.loggedIn());
+                        setStatus(enable ? "详细日志已开启：switch/qqmusic/logs/verbose.log"
+                                         : "详细日志已关闭，文件已保留");
+                        break;
+                    }
+                    case 7: quit_ = true; break;
                     default: break;
                 }
             }
@@ -1523,10 +1534,11 @@ void Ui::drawSettings() {
     items.push_back({"刷新封面缓存", "清掉内存里的封面纹理"});
     items.push_back({"日志位置", "sdmc:/switch/qqmusic/logs/app.log"});
     items.push_back({"存储信息", "缓存与 SD 剩余空间"});
+    items.push_back({"详细日志", verboseEnabled() ? "开 · A 停止并保留 verbose.log" : "关 · A 开始新记录（覆盖上次）"});
     items.push_back({"退出程序", "回到 hbmenu"});
 
     for (int i = 0; i < (int)items.size(); ++i) {
-        int ry = y0 + i * 68;
+        int ry = y0 + i * 61;
         bool sel = !nav_focus_ && i == settings_cursor_;
         fillRoundRect(x0, ry, w, 60, 12, sel ? kPanelHi : kPanelSoft);
         if (sel) fillRoundRect(x0, ry + 16, 3, 28, 2, kAccent);
@@ -1534,7 +1546,7 @@ void Ui::drawSettings() {
         textClip(x0 + 300, ry + 20, w - 340, items[i].value, kSub, font_xs_);
     }
 
-    text(x0, y0 + 7 * 68 + 8, "A 执行   ↑↓ 选择   B 返回首页   X 播放页", kDim, font_xs_);
+    text(x0, y0 + 8 * 61 + 8, "A 执行   ↑↓ 选择   B 返回首页   X 播放页", kDim, font_xs_);
 }
 
 // ---------------------------------------------------------------------------

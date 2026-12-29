@@ -107,6 +107,7 @@ void Player::fail(const std::string &msg) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (error_.empty()) error_ = msg;
     state_ = PlayState::Error;
+    verbosef("player failure");
     logf("[player] 失败：%s", msg.c_str());
 }
 
@@ -214,6 +215,7 @@ void Player::threadEntry(void *arg) {
 }
 
 void Player::threadMain(std::string url, bool is_file, Song song) {
+    verbosef("player source=%s", is_file ? "cache" : "network");
     logf("[player] start %s", is_file ? "file" : "url");
 
     if (is_file) {
@@ -421,6 +423,7 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, bool is_stream, Strea
             if (!started) {
                 started = true;
                 state_ = PlayState::Playing;
+                verbosef("player first_buffer_submitted=1");
                 logf("[player] 首帧出声");
             }
         }

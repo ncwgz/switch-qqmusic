@@ -232,6 +232,7 @@ static HttpResult perform(CURL *curl, const std::string &url,
                           const std::string &referer, HttpClient *self, bool follow) {
     HttpResult result;
     if (!curl) {
+        result.curl_code = CURLE_FAILED_INIT;
         result.error = "curl initialization failed";
         return result;
     }
@@ -278,6 +279,10 @@ static HttpResult perform(CURL *curl, const std::string &url,
     }
 
     CURLcode code = curl_easy_perform(curl);
+    result.curl_code = (int)code;
+    double seconds = 0;
+    curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME, &seconds);
+    result.elapsed_ms = (long)(seconds * 1000);
     if (hdrs) curl_slist_free_all(hdrs);
 
     if (code != CURLE_OK) {
@@ -328,6 +333,13 @@ bool HttpClient::download(const std::string &url, std::vector<unsigned char> &ou
     if (hdrs) curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, hdrs);
 
     CURLcode code = curl_easy_perform(curl_);
+    if (verboseEnabled()) {
+        long http = 0;
+        double seconds = 0;
+        curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &http);
+        curl_easy_getinfo(curl_, CURLINFO_TOTAL_TIME, &seconds);
+        verbosef("download http=%ld curl=%d ms=%.0f", http, (int)code, seconds * 1000);
+    }
     if (hdrs) curl_slist_free_all(hdrs);
 
     if (code != CURLE_OK) {
@@ -395,6 +407,13 @@ bool HttpClient::downloadStream(const std::string &url, StreamWriteFn fn, void *
     if (hdrs) curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, hdrs);
 
     CURLcode code = curl_easy_perform(curl_);
+    if (verboseEnabled()) {
+        long http = 0;
+        double seconds = 0;
+        curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &http);
+        curl_easy_getinfo(curl_, CURLINFO_TOTAL_TIME, &seconds);
+        verbosef("stream http=%ld curl=%d ms=%.0f", http, (int)code, seconds * 1000);
+    }
     if (hdrs) curl_slist_free_all(hdrs);
 
     if (total_bytes && content_length_ > 0) *total_bytes = (size_t)content_length_;

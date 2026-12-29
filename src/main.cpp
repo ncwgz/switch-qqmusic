@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
 
     romfsInit();
     logInit();
-    logf("===== QQ 音乐 for Switch 0.4.1-qr2 启动 =====");
+    logf("===== QQ 音乐 for Switch 0.4.1-qr3 启动 =====");
 
     plInitialize(PlServiceType_User);
     socketInitializeDefault();
@@ -72,6 +72,7 @@ int main(int argc, char **argv) {
 
     logf("[main] 退出");
     ui.shutdown();
+    setVerboseLog(false);
     plExit();
     socketExit();
     romfsExit();

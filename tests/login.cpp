@@ -1,5 +1,6 @@
 // Run with python3 tests/login.py. Every transfer goes to a local HTTPS fixture.
 #include "api.hpp"
+#include "util.hpp"
 #include <cassert>
 #include <cstdlib>
 #include <curl/curl.h>
@@ -19,6 +20,12 @@ extern "C" CURLcode __wrap_curl_easy_perform(CURL *curl) {
 
 int main() {
     setbuf(stdout, nullptr);
+    assert(!qqm::verboseEnabled());
+    qqm::verbosef("disabled_before");
+    assert(qqm::setVerboseLog(true));
+    qqm::verbosef("old_capture");
+    assert(qqm::setVerboseLog(false));
+    assert(qqm::setVerboseLog(true) && qqm::verboseEnabled());
     qqm::HttpClient http;
     qqm::QQMusicApi api(http);
     std::string sig, error;
@@ -35,13 +42,35 @@ int main() {
     for (int i = 0; i < 2; ++i) {
         start();
         assert(api.qrCheck(sig, &error) == 2 && error.empty());
-        assert(api.loggedIn() && api.musicid() == 1234);
+        assert(api.loggedIn() && api.musicid() == 987654321);
         assert(http.cookie("p_skey").empty() && http.cookie("qrsig").empty());
+        if (i == 0) {
+            qqm::Song song;
+            song.mid = "test_track";
+            auto playback = api.songUrl(song, qqm::Quality::Standard);
+            assert(playback.ok() && playback.url == "https://example.invalid/file?private=test_link");
+            for (const char *scenario : {"missing", "invalid", "top_error", "item_error", "empty", "http"}) {
+                song.mid = std::string("test_") + scenario;
+                playback = api.songUrl(song, qqm::Quality::Standard);
+                assert(!playback.ok() && !playback.error.empty());
+                assert(playback.error.find("VIP") == std::string::npos);
+                if (song.mid == "test_top_error") assert(playback.result_code == 2001);
+                if (song.mid == "test_item_error") assert(playback.result_code == 104003);
+            }
+            std::vector<qqm::Song> songs;
+            std::vector<qqm::Playlist> playlists;
+            assert(api.search("test_private_search", 1, 40, songs, error));
+            assert(api.myPlaylists(playlists, error) && playlists.size() == 1);
+            assert(api.playlistSongs("test_playlist", songs, error) && songs.empty());
+            assert(!api.dailyRecommend(songs, error));
+            assert(qqm::setVerboseLog(false) && !qqm::verboseEnabled());
+            qqm::verbosef("disabled_after");
+        }
         api.saveSession("saved.txt");
         api.logout();
         assert(!api.loggedIn() && http.cookies().empty());
         api.loadSession("saved.txt");
-        assert(api.loggedIn() && api.musicid() == 1234);
+        assert(api.loggedIn() && api.musicid() == 987654321);
         api.logout();
     }
     for (int i = 0; i < 4; ++i) {

@@ -11,6 +11,8 @@ namespace qqm {
 
 struct HttpResult {
     long status = 0;
+    int curl_code = 0;
+    long elapsed_ms = 0;
     std::string body;
     std::string error;
     std::string location;   // 3xx 的 Location（不跟随跳转时用）

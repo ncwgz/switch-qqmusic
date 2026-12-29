@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #ifdef __SWITCH__
 #include <switch.h>
 #else
@@ -39,6 +40,30 @@ std::string queryParam(const std::string &url, const std::string &key) {
         pos = end + 1;
     }
     return "";
+}
+
+// Log known status fields only. Neither arbitrary server messages nor JSON
+// fragments belong in the shareable log, even when the server returns HTML.
+std::string statusField(const JsonView &json, const std::string &path) {
+    std::string value;
+    if (!json.get(path, value)) return "missing";
+    if (value == "null") return "null";
+    const size_t first = !value.empty() && value[0] == '-' ? 1 : 0;
+    if (value.size() <= first || value.size() - first > 8 ||
+        value.find_first_not_of("0123456789", first) != std::string::npos) return "invalid";
+    return value;
+}
+
+void traceReply(const char *operation, const HttpResult &r, const char *key, bool signedIn) {
+    if (!verboseEnabled()) return;
+    const auto start = r.body.find_first_not_of(" \r\n\t");
+    const char *shape = start == std::string::npos ? "empty" :
+                        r.body[start] == '{' ? "object" : r.body[start] == '[' ? "array" :
+                        r.body[start] == '<' ? "markup" : "other";
+    const JsonView json(r.body);
+    verbosef("%s http=%ld curl=%d ms=%ld bytes=%zu body=%s signed_in=%d top=%s %s=%s",
+             operation, r.status, r.curl_code, r.elapsed_ms, r.body.size(), shape, (int)signedIn,
+             statusField(json, "code").c_str(), key, statusField(json, std::string(key) + "/code").c_str());
 }
 
 // QQ 音乐的分页接口偶尔把数字当字符串返回
@@ -84,6 +109,7 @@ bool QQMusicApi::qrCreate(std::vector<unsigned char> &png, std::string &qrsig,
         "?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=0.123456&daid=383&pt_3rd_aid=100497308";
 
     HttpResult r = login_.get(url, "https://xui.ptlogin2.qq.com/");
+    if (!r.success()) verbosef("qr_create http=%ld curl=%d", r.status, r.curl_code);
     if (!r.success()) {
         logf("[api] ptqrshow failed status=%ld err=%s", r.status, r.error.c_str());
         if (err) {
@@ -97,6 +123,7 @@ bool QQMusicApi::qrCreate(std::vector<unsigned char> &png, std::string &qrsig,
     // 图片就是整个 body
     png = std::vector<unsigned char>(r.body.begin(), r.body.end());
     qrsig = login_.browserCookie("qrsig", "ssl.ptlogin2.qq.com", "/ptqrlogin");
+    verbosef("qr_create http=%ld curl=%d qr_present=%d", r.status, r.curl_code, (int)!qrsig.empty());
     logf("[api] qr png %zu bytes, qrsig=%s", png.size(), qrsig.empty() ? "(none)" : "ok");
     if (png.empty()) {
         if (err) *err = "二维码图片为空（接口没返回图）";
@@ -229,6 +256,7 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
         return 0;
     }
     const std::string code = fields[0];
+    verbosef("qr status=%s", code.c_str());
     logf("[api] ptqrlogin code=%s", code.c_str());
     if (code == "66") return 0;   // 没扫
     if (code == "67") return 1;   // 扫了，等手机点确认
@@ -267,12 +295,16 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
     auto check = login_.getNoRedirect(callback, "https://xui.ptlogin2.qq.com/");
     std::string p_skey = keyForGraph();
     const bool canJump = isRedirect(check.status) && isJump(check.location);
+    verbosef("check_sig http=%ld curl=%d jump=%d session=%d", check.status, check.curl_code,
+             (int)canJump, (int)!p_skey.empty());
     logf("[api] check_sig http=%ld next=%s p_skey=%s", check.status,
          canJump ? "login_jump" : (check.location.empty() ? "none" : "other"),
          p_skey.empty() ? "-" : "ok");
     if (p_skey.empty() && canJump) {
         check = login_.getNoRedirect(check.location, "https://xui.ptlogin2.qq.com/");
         p_skey = keyForGraph();
+        verbosef("login_jump http=%ld curl=%d session=%d", check.status, check.curl_code,
+                 (int)!p_skey.empty());
         logf("[api] login_jump http=%ld p_skey=%s", check.status, p_skey.empty() ? "-" : "ok");
     }
     if ((!check.ok() && !isRedirect(check.status)) || p_skey.empty()) {
@@ -299,6 +331,7 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
         queryParam(r3.location, "state") == state) {
         code2 = queryParam(r3.location, "code");
     }
+    verbosef("authorize http=%ld curl=%d code_present=%d", r3.status, r3.curl_code, (int)!code2.empty());
     logf("[api] authorize http=%ld callback=%s state=%s code=%s", r3.status,
          startsWith(r3.location, "https://y.qq.com/portal/wx_redirect.html?") ? "ok" : "-",
          queryParam(r3.location, "state") == state ? "ok" : "-", code2.empty() ? "-" : "ok");
@@ -312,6 +345,7 @@ int QQMusicApi::qrCheck(const std::string &qrsig, std::string *err) {
                        "\"param\":{\"code\":" + jstr(code2) + "}}}";
     HttpResult r4 = login_.postJson(requestUrl(), body, "https://y.qq.com/");
     login_.clearCookies();
+    traceReply("login", r4, "req", loggedIn());
     JsonView j(r4.body);
     long long ridx = (long long)j.num("req/code", -1);
     long long mid = (long long)j.num("req/data/musicid", 0);
@@ -385,6 +419,7 @@ void QQMusicApi::loadSession(const std::string &cookies_path) {
         musicid_ = atoll(http_.cookie("musicid").c_str());
         if (musicid_ > 0) uin_ = std::to_string(musicid_);
     }
+    verbosef("session loaded=%d", (int)loggedIn());
     logf("[api] session: identity=%s musickey=%s loggedIn=%d", uin_.empty() ? "-" : "ok",
          musickey_.empty() ? "-" : "ok", (int)loggedIn());
 }
@@ -395,7 +430,8 @@ void QQMusicApi::saveSession(const std::string &cookies_path) {
         http_.setCookie("musicid", std::to_string(musicid_));
     }
     if (!g_tk_.empty()) http_.setCookie("g_tk", g_tk_);
-    http_.saveCookies(cookies_path);
+    const bool saved = http_.saveCookies(cookies_path);
+    verbosef("session save_ok=%d logged_in=%d", (int)saved, (int)loggedIn());
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +514,7 @@ bool QQMusicApi::search(const std::string &keyword, int page, int page_size, std
                        ",\"query\":" + jstr(keyword) + ",\"search_type\":0}}}";
 
     HttpResult r = http_.postJson(requestUrl(), body, kReferer);
+    traceReply("search", r, "req_1", loggedIn());
     if (!r.success()) {
         error = "网络错误（" + std::to_string(r.status) + "）";
         logf("[api] search http fail %ld %s", r.status, r.error.c_str());
@@ -488,8 +525,7 @@ bool QQMusicApi::search(const std::string &keyword, int page, int page_size, std
     int64_t code = root.num("req_1/code", -1);
     if (code != 0) {
         error = "搜索接口返回 code=" + std::to_string((long long)code);
-        logf("[api] search code=%lld msg=%s", (long long)code,
-             root.str("req_1/msg").c_str());
+        logf("[api] search code=%lld", (long long)code);
         return false;
     }
 
@@ -502,7 +538,8 @@ bool QQMusicApi::search(const std::string &keyword, int page, int page_size, std
         Song s = parseSong(item);
         if (!s.mid.empty()) out.push_back(s);
     }
-    logf("[api] search '%s' -> %zu songs", keyword.c_str(), out.size());
+    verbosef("search received=%zu parsed=%zu", list.size(), out.size());
+    logf("[api] search -> %zu songs", out.size());
     return true;
 }
 
@@ -532,13 +569,16 @@ bool QQMusicApi::myPlaylists(std::vector<Playlist> &out, std::string &error) {
                        jstr(uin) + "}}}";
 
     HttpResult r = http_.postJson(requestUrl(), body, kReferer);
+    traceReply("playlists", r, "req_1", loggedIn());
     if (!r.success()) {
         error = "网络错误";
         return false;
     }
     JsonView root(r.body);
     std::vector<std::string> v;
-    if (root.array("req_1/data/v_playlist", v)) {
+    const bool found = root.array("req_1/data/v_playlist", v);
+    verbosef("playlists v_playlist=%s count=%zu local_entries=1", found ? "array" : "missing", v.size());
+    if (found) {
         for (auto &item : v) {
             JsonView p(item);
             Playlist pl;
@@ -568,6 +608,7 @@ bool QQMusicApi::playlistSongs(const std::string &dissid, std::vector<Song> &out
                        "\"userinfo\":1}}}";
 
     HttpResult r = http_.postJson(requestUrl(), body, kReferer);
+    traceReply("playlist_songs", r, "req_1", loggedIn());
     if (!r.success()) {
         error = "网络错误";
         return false;
@@ -575,6 +616,7 @@ bool QQMusicApi::playlistSongs(const std::string &dissid, std::vector<Song> &out
     JsonView root(r.body);
     std::vector<std::string> list;
     if (!root.array("req_1/data/songlist", list)) {
+        verbosef("playlist_songs songlist=missing");
         error = "歌单读取失败";
         return false;
     }
@@ -582,7 +624,8 @@ bool QQMusicApi::playlistSongs(const std::string &dissid, std::vector<Song> &out
         Song s = parseSong(item);
         if (!s.mid.empty()) out.push_back(s);
     }
-    logf("[api] playlist %s -> %zu songs", dissid.c_str(), out.size());
+    verbosef("playlist_songs received=%zu parsed=%zu", list.size(), out.size());
+    logf("[api] playlist -> %zu songs", out.size());
     return true;
 }
 
@@ -600,6 +643,7 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
                        "\"page\":0,\"v_cache\":{}}}}";
 
     HttpResult r = http_.postJson(requestUrl(), body, kReferer);
+    traceReply("recommend", r, "req_2", loggedIn());
     if (!r.success()) {
         error = "网络错误";
         return false;
@@ -608,7 +652,8 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
     // 推荐流层级：req_2/data/v_shelf[] -> v_niche[] -> v_card[]
     std::vector<std::string> shelf;
     if (!root.array("req_2/data/v_shelf", shelf)) {
-        error = "推荐接口无数据（可能未登录）";
+        verbosef("recommend v_shelf=missing");
+        error = "推荐接口未返回列表";
         return false;
     }
     std::vector<std::string> niches;
@@ -630,6 +675,7 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error) {
             }
         }
     }
+    verbosef("recommend shelves=%zu parsed=%zu", shelf.size(), out.size());
     logf("[api] dailyRecommend -> %zu", out.size());
     return !out.empty();
 }
@@ -649,6 +695,7 @@ static const char *qualityName(Quality q) {
 SongUrl QQMusicApi::songUrl(const Song &song, Quality quality) {
     SongUrl result;
     if (song.mid.empty()) {
+        verbosef("vkey input=missing_song_id");
         result.error = "songmid 为空";
         return result;
     }
@@ -686,26 +733,50 @@ SongUrl QQMusicApi::songUrl(const Song &song, Quality quality) {
             std::string("10000") + "\",\"songmid\":[" + jstr(song.mid) + "],\"songtype\":[0],"
             "\"uin\":" +
             jstr(uin) + ",\"loginflag\":1,\"platform\":\"20\",\"filename\":[" +
-            jstr(filename) + "]}}";
+            jstr(filename) + "]}}}";
 
+        verbosef("vkey quality=%s media_id=%d identity=%d request_bytes=%zu", qualityName(q),
+                 (int)!song.media_mid.empty(), (int)(uin != "0"), body.size());
         HttpResult r = http_.postJson(requestUrl(), body, kReferer);
+        traceReply("vkey", r, "req_1", loggedIn());
         if (!r.success()) {
-            result.error = "网络错误";
+            result.error = r.status == 0 ? "播放请求网络错误" :
+                           r.ok() ? "播放接口返回空响应" : "播放请求 HTTP " + std::to_string(r.status);
             continue;
         }
 
         JsonView root(r.body);
-        int64_t code = root.num("req_1/code", -1);
-        result.result_code = (int)code;
+        const std::string module = statusField(root, "req_1/code");
+        const std::string top = statusField(root, "code");
+        const std::string item = statusField(root, "req_1/data/midurlinfo/0/result");
+        auto numeric = [](const std::string &s) {
+            return s != "missing" && s != "null" && s != "invalid";
+        };
         std::string purl = root.str("req_1/data/midurlinfo/0/purl");
         std::string sip = root.str("req_1/data/sip/0");
+        const bool absolute = startsWith(purl, "https://") || startsWith(purl, "http://");
+        verbosef("vkey item=%s purl=%s sip=%d", item.c_str(),
+                 purl.empty() ? "empty" : absolute ? "absolute" : "relative", (int)!sip.empty());
+        logf("[api] vkey @%s top=%s code=%s item=%s purl=%s", qualityName(q),
+             top.c_str(), module.c_str(), item.c_str(), purl.empty() ? "(empty)" : "ok");
 
-        logf("[api] vkey %s @%s -> code=%lld purl=%s", song.mid.c_str(), qualityName(q),
-             (long long)code, purl.empty() ? "(empty)" : "ok");
-
-        if (!purl.empty() && !sip.empty()) {
+        // A missing module code is a parsing/response issue, not evidence of a VIP restriction.
+        const std::string failure = numeric(top) && top != "0" ? top :
+                                    numeric(module) && module != "0" ? module :
+                                    numeric(item) && item != "0" ? item : "";
+        result.result_code = !failure.empty() ? std::atoi(failure.c_str()) : module == "0" ? 0 : -1;
+        if (!failure.empty()) {
+            result.error = failure == "104003" ? "请检查登录状态和播放权限 (104003)" :
+                           "播放接口返回 code=" + failure;
+        } else if (module != "0") {
+            result.error = "播放响应缺少有效状态码";
+        } else if (purl.empty()) {
+            result.error = "未返回播放地址";
+        } else if (sip.empty() && !absolute) {
+            result.error = "未返回播放服务器地址";
+        } else {
             // purl 有时已带前缀域名
-            if (purl.rfind("http", 0) == 0) {
+            if (absolute) {
                 result.url = purl;
             } else {
                 if (!sip.empty() && sip.back() != '/') sip += "/";
@@ -719,14 +790,6 @@ SongUrl QQMusicApi::songUrl(const Song &song, Quality quality) {
             return result;
         }
 
-        // code 表：104003 = 未登录/无权限；其它多为无版权
-        if (code == 104003) {
-            result.error = "需要登录（或登录已失效）";
-        } else if (q == Quality::Lossless && !song.has_lossless) {
-            result.error = "该曲目没有无损，已降到 MP3";
-        } else {
-            result.error = "无版权或 VIP 限制";
-        }
     }
 
     return result;
@@ -819,6 +882,7 @@ bool QQMusicApi::lyric(const std::string &songmid, LyricDoc &out) {
                        jstr(songmid) + ",\"songID\":0}}}";
 
     HttpResult r = http_.postJson(requestUrl(), body, kReferer);
+    traceReply("lyric", r, "req_1", loggedIn());
     if (!r.success()) return false;
 
     JsonView root(r.body);
@@ -851,11 +915,11 @@ bool QQMusicApi::lyric(const std::string &songmid, LyricDoc &out) {
     }
 
     if (lrc_raw.empty()) {
-        logf("[api] lyric %s: empty", songmid.c_str());
+        logf("[api] lyric empty");
         return false;
     }
     out = parseLrc(lrc_raw, tr_raw);
-    logf("[api] lyric %s: %zu lines timed=%d", songmid.c_str(), out.lines.size(),
+    logf("[api] lyric %zu lines timed=%d", out.lines.size(),
          (int)out.timed);
     return true;
 }

@@ -9,7 +9,7 @@ import tempfile
 import threading
 from urllib.parse import urlsplit, parse_qs
 
-CALLBACK = ('https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1&uin=1234'
+CALLBACK = ('https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1&uin=987654321'
             '&service=ptqrlogin&nodirect=0&ptsigx=test_sig&s_url=https%3A%2F%2Fgraph.qq.com&extra=kept')
 JUMP = 'https://graph.qq.com/oauth2.0/login_jump?test=1'
 KEY = 'p_skey=test_key; Domain=.graph.qq.com; Path=/; Secure; HttpOnly'
@@ -72,9 +72,42 @@ class Fixture(BaseHTTPRequestHandler):
             state = parse_qs(body)['state'][0] if self.server.case != 'bad_state' else 'mismatch'
             return self.respond(302, location='https://y.qq.com/portal/wx_redirect.html?'
                                 'login_type=1&code=test_code&state=' + state)
-        assert self.path == '/cgi-bin/musicu.fcg' and not ck
+        assert self.path == '/cgi-bin/musicu.fcg'
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError as exc:
+            print('Invalid request JSON:', exc.msg, 'at end of body:', exc.pos == len(body))
+            return self.respond(400, '{}')
+        if 'req' not in payload:
+            assert 'qm_keyst=test_music' in ck
+            request = payload.get('req_1') or payload['req_2']
+            method = request['method']
+            if method == 'DoSearchForQQMusicDesktop':
+                return self.respond(200, '{"req_1":{"code":0,"data":{"body":{"song":{"list":[]}}}}}')
+            if method == 'GetPlaylistByUin':
+                return self.respond(200, '{"req_1":{"code":0,"data":{"v_playlist":[]}}}')
+            if method == 'CgiGetDiss':
+                return self.respond(200, '{"req_1":{"code":0,"data":{"songlist":[]}}}')
+            if method == 'GetRecommendFeed':
+                return self.respond(200, '{"req_2":{"code":900,"msg":"test_private_message"}}')
+            assert method == 'CgiGetVkey' and request['param']['filename']
+            track = request['param']['songmid'][0]
+            if track == 'test_missing':
+                return self.respond(200, '{"msg":"test_private_message"}')
+            if track == 'test_invalid':
+                return self.respond(200, '{"req_1":{"code":"test_secret"}}')
+            if track == 'test_top_error':
+                return self.respond(200, '{"code":2001}')
+            if track == 'test_http':
+                return self.respond(503, '<html>test_private_html</html>')
+            url = 'file?private=test_link' if track == 'test_track' else ''
+            item_code = 104003 if track == 'test_item_error' else 0
+            return self.respond(200, json.dumps({'code': 0, 'req_1': {'code': 0, 'data': {
+                'midurlinfo': [{'result': item_code, 'purl': url}],
+                'sip': ['https://example.invalid/']}}}))
+        assert not ck
         assert json.loads(body)['req']['param']['code'] == 'test_code'
-        self.respond(200, '{"req":{"code":0,"data":{"musicid":1234,"musickey":"test_music"}}}')
+        self.respond(200, '{"req":{"code":0,"data":{"musicid":987654321,"musickey":"test_music"}}}')
 
 
 def run():
@@ -86,6 +119,9 @@ def run():
                         'src/util.cpp', 'src/http.cpp', '-Wl,--wrap=curl_easy_perform',
                         '-lcurl', '-o', binary], cwd=root, check=True)
         (work / 'romfs:').mkdir()
+        logs = work / 'sdmc:/switch/qqmusic/logs'
+        logs.mkdir(parents=True)
+        (logs / 'app.log').write_text('test_preexisting_log')
         (work / 'partial.txt').write_text('qm_keyst=partial;')
         ca = work / 'romfs:/cacert.pem'
         hosts = ['ssl.ptlogin2.qq.com', 'ssl.ptlogin2.graph.qq.com', 'graph.qq.com', 'u.y.qq.com']
@@ -104,6 +140,16 @@ def run():
                 assert b'test_' not in result.stdout and b'ptsigx=' not in result.stdout
                 print(result.stdout.decode(), result.stderr.decode())
                 result.check_returncode()
+                trace = (logs / 'verbose.log').read_text()
+                for marker in ('test_', 'old_capture', 'disabled_', '987654321', 'https://', 'ptsigx',
+                               'p_skey', 'qm_keyst', 'musickey', 'Cookie:', 'authst'):
+                    assert marker not in trace, marker
+                for marker in ('vkey http=200 curl=0', 'vkey http=503', 'body=markup', 'req_1=missing',
+                               'req_1=invalid', 'top=2001', 'item=104003', 'purl=empty', 'purl=relative',
+                               'v_playlist=array count=0', 'playlist_songs received=0', 'req_2=900',
+                               'recommend v_shelf=missing', 'search received=0'):
+                    assert marker in trace, marker
+                print('Verbose log tests passed')
                 assert b'test_key' not in (work / 'saved.txt').read_bytes()
             finally:
                 server.shutdown()
