@@ -73,9 +73,22 @@ void CoverLoader::pump() {
                                              SDL_TEXTUREACCESS_STATIC, kv.second.dim,
                                              kv.second.dim);
         if (!tex) continue;
-        SDL_UpdateTexture(tex, nullptr, kv.second.rgba.data(), kv.second.dim * 4);
+        if (SDL_UpdateTexture(tex, nullptr, kv.second.rgba.data(), kv.second.dim * 4) < 0) {
+            SDL_DestroyTexture(tex);
+            continue;
+        }
+        SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
         SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
         std::lock_guard<std::mutex> lk(mutex_);
+        // Full-size art is only used on the player. Keep previous HD covers
+        // on disk instead of accumulating a 1 MiB GPU texture per track.
+        if (startsWith(kv.first, "hd500_")) {
+            for (auto it = textures_.begin(); it != textures_.end();) {
+                if (!startsWith(it->first, "hd500_")) { ++it; continue; }
+                SDL_DestroyTexture(it->second);
+                it = textures_.erase(it);
+            }
+        }
         textures_[kv.first] = tex;
     }
 }
@@ -94,7 +107,7 @@ void CoverLoader::workerMain() {
             std::lock_guard<std::mutex> lk(mutex_);
             if (!queue_.empty()) {
                 job = queue_.front();
-                queue_.erase(queue_.begin());
+                // Keep the job in the queue while in flight to deduplicate frame requests.
                 have = true;
             }
         }
@@ -136,11 +149,13 @@ void CoverLoader::workerMain() {
 
         std::vector<uint8_t> rgba;
         int dim = 0;
-        bool ok = !bytes.empty() && decodePngToRgba(bytes, rgba, dim) && dim > 0;
+        bool ok = !bytes.empty() && decodePngToRgba(bytes, rgba, dim) && dim > 0 &&
+                  rgba.size() == (size_t)dim * dim * 4;
         {
             std::lock_guard<std::mutex> lk(mutex_);
+            queue_.erase(queue_.begin());
             if (ok) {
-                ready_[job.key] = Ready{rgba, dim};
+                ready_[job.key] = Ready{std::move(rgba), dim};
             } else {
                 if (failed_.size() < 512) failed_.push_back(job.key);
             }

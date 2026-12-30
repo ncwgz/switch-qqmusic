@@ -103,7 +103,7 @@ public:
     void saveSession(const std::string &cookies_path);
 
     // 封面地址：专辑小图（300x300），key 就是 album_mid
-    static std::string coverUrl(const std::string &album_mid);
+    static std::string coverUrl(const std::string &album_mid, int size = 300);
     // 歌单封面可能是 http:// 或带 ?param=，统一成可用的 https 地址
     static std::string normalizeCoverUrl(const std::string &raw, int size = 300);
 

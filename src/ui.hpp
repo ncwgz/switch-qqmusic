@@ -31,6 +31,7 @@ enum class Screen {
     ForYou,
 };
 
+// Layout units, independent of the native framebuffer size.
 constexpr int kScreenW = 1280;
 constexpr int kScreenH = 720;
 constexpr int kNavW = 208;
@@ -102,7 +103,8 @@ private:
     void textCenter(int cx, int y, const std::string &s, Color c, TTF_Font *font);
 
     // 封面：有纹理画图，没有画占位块
-    void drawCover(int x, int y, int size, const std::string &key, const std::string &url);
+    void drawCover(int x, int y, int size, const std::string &key, const std::string &url,
+                   bool largeAlbum = false);
 
     // ---- 结构件 ----
     void drawNav();
@@ -258,6 +260,19 @@ private:
     const Song *selected() const;
     std::string sleepText() const;
     SDL_Texture *brand_ = nullptr;
+    SDL_Texture *brand_hd_ = nullptr;
+    int display_mode_ = -1;
+    bool hd_ = false;
+    bool openDisplay(int width, int height);
+    bool syncDisplay();
+    void updateFonts();
+
+    // Round both edges, so adjacent rectangles never have a half-pixel gap.
+    int px(int n) const { return hd_ ? (n*3 + (n >= 0 ? 1 : -1))/2 : n; }
+    SDL_Rect pixels(int x, int y, int w, int h) const {
+        return {px(x), px(y), px(x+w)-px(x), px(y+h)-px(y)};
+    }
+    void fillPixels(SDL_Rect rect, Color c);
     void drawPanel();
     bool panelInput(u64 down, bool up, bool dn, bool left, bool right);
 };

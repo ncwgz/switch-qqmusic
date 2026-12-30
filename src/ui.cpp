@@ -88,56 +88,9 @@ bool Ui::init() {
     }
     if (TTF_Init() != 0) logf("[ui] TTF_Init failed: %s", TTF_GetError());
 
-    window_ = SDL_CreateWindow("QQMusic", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, kScreenW,
-                               kScreenH, SDL_WINDOW_SHOWN);
-    if (!window_) {
-        logf("[ui] CreateWindow failed: %s", SDL_GetError());
-        return false;
-    }
-    renderer_ = SDL_CreateRenderer(window_, -1,
-                                   SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (!renderer_) renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
-    if (!renderer_) {
-        logf("[ui] CreateRenderer failed: %s", SDL_GetError());
-        return false;
-    }
-    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
-
-    // Use the small, pre-scaled artwork so the controls stay crisp at 40 px.
-    size_t bytes = 0;
-    auto *png = static_cast<unsigned char *>(SDL_LoadFile("romfs:/brand.png", &bytes));
-    if (png) {
-        std::vector<uint8_t> rgba;
-        int dim = 0;
-        if (decodePngToRgba({png, png + bytes}, rgba, dim) &&
-            dim == 40 && rgba.size() == 40*40*4) {
-            brand_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, dim, dim);
-            if (brand_ && SDL_UpdateTexture(brand_, nullptr, rgba.data(), dim*4) != 0) {
-                SDL_DestroyTexture(brand_);
-                brand_ = nullptr;
-            }
-        }
-        SDL_free(png);
-    }
-
-    // 系统共享字体，省掉 romfs 里 8MB 字体
-    if (R_SUCCEEDED(plGetSharedFontByType(&pl_font_, PlSharedFontType_ChineseSimplified))) {
-        auto open = [&](int pt) -> TTF_Font * {
-            SDL_RWops *rw = SDL_RWFromConstMem(pl_font_.address, (int)pl_font_.size);
-            if (!rw) return nullptr;
-            return TTF_OpenFontRW(rw, 1, pt);
-        };
-        font_xs_ = open(14);
-        font_s_ = open(17);
-        font_m_ = open(21);
-        font_l_ = open(27);
-        font_xl_ = open(44);
-        logf("[ui] shared font: %s", font_s_ ? "ok" : "fail");
-    }
-    if (!font_s_) {
+    if (R_FAILED(plGetSharedFontByType(&pl_font_, PlSharedFontType_ChineseSimplified)))
         logf("[ui] 共享字体不可用，文字会缺字");
-        font_xs_ = font_s_ = font_m_ = font_l_ = font_xl_ = nullptr;
-    }
+    if (!syncDisplay()) return false;
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad_);
@@ -196,7 +149,8 @@ void Ui::shutdown() {
     font_xs_ = font_s_ = font_m_ = font_l_ = font_xl_ = nullptr;
     TTF_Quit();
     if (brand_) SDL_DestroyTexture(brand_);
-    brand_ = nullptr;
+    if (brand_hd_) SDL_DestroyTexture(brand_hd_);
+    brand_ = brand_hd_ = nullptr;
     if (renderer_) SDL_DestroyRenderer(renderer_);
     if (window_) SDL_DestroyWindow(window_);
     renderer_ = nullptr;
@@ -215,7 +169,11 @@ void Ui::clear(Color c) {
 
 void Ui::fillRect(int x, int y, int w, int h, Color c) {
     if (w <= 0 || h <= 0) return;
-    SDL_Rect r{x, y, w, h};
+    fillPixels(pixels(x, y, w, h), c);
+}
+
+void Ui::fillPixels(SDL_Rect r, Color c) {
+    if (r.w <= 0 || r.h <= 0) return;
     SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
     SDL_RenderFillRect(renderer_, &r);
 }
@@ -223,6 +181,7 @@ void Ui::fillRect(int x, int y, int w, int h, Color c) {
 void Ui::fillCircle(int cx, int cy, int r, Color c) {
     if (r <= 0) return;
     SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
+    cx = px(cx); cy = px(cy); r = px(r);
     for (int dy = -r; dy <= r; ++dy) {
         int dx = (int)(sqrtf((float)(r * r - dy * dy)) + 0.5f);
         SDL_Rect row{cx - dx, cy + dy, dx * 2 + 1, 1};
@@ -236,11 +195,13 @@ void Ui::fillRoundRect(int x, int y, int w, int h, int r, Color c) {
         fillRect(x, y, w, h, c);
         return;
     }
+    auto rect = pixels(x, y, w, h);
+    x = rect.x; y = rect.y; w = rect.w; h = rect.h; r = px(r);
     if (r * 2 > h) r = h / 2;
     if (r * 2 > w) r = w / 2;
-    fillRect(x + r, y, w - 2 * r, h, c);
-    fillRect(x, y + r, r, h - 2 * r, c);
-    fillRect(x + w - r, y + r, r, h - 2 * r, c);
+    fillPixels({x + r, y, w - 2 * r, h}, c);
+    fillPixels({x, y + r, r, h - 2 * r}, c);
+    fillPixels({x + w - r, y + r, r, h - 2 * r}, c);
     SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
     for (int dy = 0; dy < r; ++dy) {
         int dx = (int)(sqrtf((float)(r * r - (r - dy - 1) * (r - dy - 1))) + 0.5f);
@@ -257,21 +218,24 @@ void Ui::fillRoundRect(int x, int y, int w, int h, int r, Color c) {
 }
 
 void Ui::fillVGradient(int x, int y, int w, int h, Color top, Color bottom) {
-    for (int i = 0; i < h; ++i) {
-        float t = h > 1 ? (float)i / (float)(h - 1) : 0.f;
+    const auto rect = pixels(x, y, w, h);
+    for (int i = 0; i < rect.h; ++i) {
+        float t = rect.h > 1 ? (float)i / (float)(rect.h - 1) : 0.f;
         Color c{(uint8_t)(top.r + (bottom.r - top.r) * t),
                 (uint8_t)(top.g + (bottom.g - top.g) * t),
                 (uint8_t)(top.b + (bottom.b - top.b) * t), 255};
-        fillRect(x, y + i, w, 1, c);
+        fillPixels({rect.x, rect.y + i, rect.w, 1}, c);
     }
 }
 
 void Ui::strokeRoundRect(int x, int y, int w, int h, int r, Color c) {
-    // 只用于 1px 描边，四角用点近似
-    fillRect(x + r, y, w - 2 * r, 1, c);
-    fillRect(x + r, y + h - 1, w - 2 * r, 1, c);
-    fillRect(x, y + r, 1, h - 2 * r, c);
-    fillRect(x + w - 1, y + r, 1, h - 2 * r, c);
+    auto rect = pixels(x, y, w, h);
+    x = rect.x; y = rect.y; w = rect.w; h = rect.h; r = px(r);
+    // Draw a hairline in physical pixels.
+    fillPixels({x + r, y, w - 2 * r, 1}, c);
+    fillPixels({x + r, y + h - 1, w - 2 * r, 1}, c);
+    fillPixels({x, y + r, 1, h - 2 * r}, c);
+    fillPixels({x + w - 1, y + r, 1, h - 2 * r}, c);
     SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
     for (int dy = 0; dy < r; ++dy) {
         int dx = (int)(sqrtf((float)(r * r - (r - dy - 1) * (r - dy - 1))) + 0.5f);
@@ -292,10 +256,10 @@ void Ui::maskCorner(int x, int y, int size, int r, Color bg) {
         int dx = (int)(sqrtf((float)(r * r - (r - dy - 1) * (r - dy - 1))) + 0.5f);
         int cut = r - dx;
         if (cut <= 0) continue;
-        fillRect(x, y + dy, cut, 1, bg);
-        fillRect(x + size - cut, y + dy, cut, 1, bg);
-        fillRect(x, y + size - dy - 1, cut, 1, bg);
-        fillRect(x + size - cut, y + size - dy - 1, cut, 1, bg);
+        fillPixels({x, y + dy, cut, 1}, bg);
+        fillPixels({x + size - cut, y + dy, cut, 1}, bg);
+        fillPixels({x, y + size - dy - 1, cut, 1}, bg);
+        fillPixels({x + size - cut, y + size - dy - 1, cut, 1}, bg);
     }
 }
 
@@ -306,23 +270,26 @@ void Ui::text(int x, int y, const std::string &s, Color c, TTF_Font *font) {
     if (!surf) return;
     SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer_, surf);
     if (tex) {
-        SDL_Rect dst{x, y, surf->w, surf->h};
+        SDL_Rect dst{px(x), px(y), surf->w, surf->h};
         SDL_RenderCopy(renderer_, tex, nullptr, &dst);
         SDL_DestroyTexture(tex);
     }
     SDL_FreeSurface(surf);
 }
 
-int Ui::textW(const std::string &s, TTF_Font *font) { return measureFont(font, s); }
+int Ui::textW(const std::string &s, TTF_Font *font) {
+    const int width = measureFont(font, s);
+    return hd_ ? (width*2 + 1)/3 : width;
+}
 
 void Ui::textClip(int x, int y, int max_w, const std::string &s, Color c, TTF_Font *font) {
     std::string out = s;
-    clipText(font, out, max_w);
+    clipText(font, out, px(x+max_w)-px(x));
     text(x, y, out, c, font);
 }
 
 void Ui::textCenter(int cx, int y, const std::string &s, Color c, TTF_Font *font) {
-    text(cx - measureFont(font, s) / 2, y, s, c, font);
+    text(cx - textW(s, font) / 2, y, s, c, font);
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,6 +1213,7 @@ void Ui::handleContentInput(u64 down, uint64_t now, bool go_up, bool go_dn, bool
 
 void Ui::frame() {
     handleInput();
+    syncDisplay();
     pollAsync();
     if (search_pending_ && !busy_) {
         search_pending_ = false;
@@ -1307,12 +1275,13 @@ void Ui::frame() {
 void Ui::drawNav() {
     fillRect(0, 0, kNavW, kScreenH, kNav);
 
-    if (brand_) {
-        SDL_Rect dst{20, 24, 40, 40};
-        SDL_RenderCopy(renderer_, brand_, nullptr, &dst);
-        maskCorner(dst.x, dst.y, dst.w, 10, kNav);
+    auto *brand = hd_ && brand_hd_ ? brand_hd_ : brand_;
+    if (brand) {
+        SDL_Rect dst = pixels(20, 24, 40, 40);
+        SDL_RenderCopy(renderer_, brand, nullptr, &dst);
+        maskCorner(dst.x, dst.y, dst.w, px(10), kNav);
     }
-    text(brand_ ? 70 : 20, 32, "QQ音乐", kText, font_m_);
+    text(brand ? 70 : 20, 32, "QQ音乐", kText, font_m_);
 
     int y = 104;
     const int offset = api_.loggedIn() ? 1 : 0;
@@ -1340,7 +1309,7 @@ void Ui::drawNav() {
     snprintf(vol, sizeof(vol), "音量 %d%%", (int)(player_.volume() * 100));
     text(24, by, vol, kDim, font_xs_);
     text(24, by + 22, "ZL / ZR 调节", kDim, font_xs_);
-    text(24, by + 46, "v0.6.0", kDim, font_xs_);
+    text(24, by + 46, hd_ ? "v0.6.0  ·  1080p" : "v0.6.0  ·  720p", kSub, font_xs_);
 }
 
 void Ui::drawTopBar(const std::string &title) {
@@ -1362,18 +1331,29 @@ void Ui::drawPlayGlyph(int cx, int cy, bool playing) {
         fillRoundRect(cx - 7, cy - 9, 5, 18, 2, Color{12, 12, 14});
         fillRoundRect(cx + 2, cy - 9, 5, 18, 2, Color{12, 12, 14});
     } else {
-        for (int dx = 0; dx <= 16; ++dx) {
-            int half = (10 * (16 - dx) + 8) / 16;
-            fillRect(cx - 6 + dx, cy - half, 1, 2 * half + 1, Color{12, 12, 14});
+        const int width = px(16);
+        for (int dx = 0; dx <= width; ++dx) {
+            int half = (px(10) * (width - dx) + width/2) / width;
+            fillPixels({px(cx - 6) + dx, px(cy) - half, 1, 2*half + 1}, Color{12, 12, 14});
         }
     }
 }
 
-void Ui::drawCover(int x, int y, int size, const std::string &key, const std::string &url) {
-    if (!key.empty() && !url.empty()) covers_.request(key, url);
-    SDL_Texture *tex = key.empty() ? nullptr : covers_.get(key);
+void Ui::drawCover(int x, int y, int size, const std::string &key, const std::string &url,
+                   bool largeAlbum) {
+    SDL_Texture *tex = nullptr;
+    if (largeAlbum && hd_ && !key.empty()) {
+        auto high = "hd500_" + key;
+        tex = covers_.get(high);
+        if (!tex) covers_.request(high, QQMusicApi::coverUrl(key, 500));
+    }
+    // Keep the existing thumbnail visible during the upgrade or if it fails.
+    if (!tex && !key.empty()) {
+        tex = covers_.get(key);
+        if (!tex && !url.empty()) covers_.request(key, url);
+    }
     if (tex) {
-        SDL_Rect dst{x, y, size, size};
+        SDL_Rect dst = pixels(x, y, size, size);
         SDL_RenderCopy(renderer_, tex, nullptr, &dst);
     } else {
         fillRoundRect(x, y, size, size, 6, kPanelHi);
@@ -1793,7 +1773,7 @@ void Ui::drawLogin() {
                               qr_dim_, qr_dim_);
         if (tex) {
             SDL_UpdateTexture(tex, nullptr, qr_rgba_.data(), qr_dim_ * 4);
-            SDL_Rect dst{qx, qy, qs, qs};
+            SDL_Rect dst = pixels(qx, qy, qs, qs);
             SDL_RenderCopy(renderer_, tex, nullptr, &dst);
             SDL_DestroyTexture(tex);
         }
@@ -1901,7 +1881,7 @@ void Ui::drawNowPlaying() {
     int cover = 320;
     int cx = 80, cy = 96;
     if (!s.album_mid.empty())
-        drawCover(cx, cy, cover, s.album_mid, QQMusicApi::coverUrl(s.album_mid));
+        drawCover(cx, cy, cover, s.album_mid, QQMusicApi::coverUrl(s.album_mid), true);
     else
         drawCover(cx, cy, cover, "", "");
     // 封面下方一点投影

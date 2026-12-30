@@ -1181,9 +1181,10 @@ bool QQMusicApi::lyric(const std::string &songmid, LyricDoc &out) {
     return true;
 }
 
-std::string QQMusicApi::coverUrl(const std::string &album_mid) {
+std::string QQMusicApi::coverUrl(const std::string &album_mid, int size) {
     if (album_mid.empty()) return "";
-    return "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + album_mid + ".jpg";
+    const std::string side = size == 500 ? "500" : "300";
+    return "https://y.gtimg.cn/music/photo_new/T002R" + side + "x" + side + "M000" + album_mid + ".jpg";
 }
 
 std::string QQMusicApi::normalizeCoverUrl(const std::string &raw, int size) {

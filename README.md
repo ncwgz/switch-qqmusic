@@ -2,6 +2,7 @@
 
 在**大气层虚拟系统（emuMMC）**上运行的原生 homebrew 版 QQ 音乐。C++17 + libnx + SDL2，不依赖 Android/Linux 子系统。
 
+- 掌机 720p、底座 1080p，插拔自动切换
 - 扫码登录（手机 QQ 扫屏幕二维码）
 - 猜你喜欢（For You）个性化电台，支持换一批和连续推荐
 - 多语言搜索 / 推荐歌单 / 我的歌单 / 队列播放
@@ -58,6 +59,14 @@ make -j$(nproc)
 SD:/switch/qqmusic/logs/app.log
 SD:/switch/qqmusic/cache/
 ```
+
+### 底座与掌机模式
+
+底座启动时客户端请求 1920 × 1080，掌机使用 1280 × 720。插拔底座时会自动更新画面，保留播放进度、队列和当前页面。若无法使用 1080p，会尝试回退到 720p。
+
+- 左侧导航栏底部的版本号旁显示客户端渲染分辨率。电视实际收到的 HDMI 信号还取决于 Switch 系统设置和电视支持的模式。
+- 在底座模式下，播放页显示 480 × 480 的专辑封面。客户端会请求 500 × 500 的图片，高清图片不可用时沿用普通封面。
+- 如需排查，查看 `app.log` 中的 `[display]` 记录。`request` 是目标尺寸，`renderer` 和 `window` 分别是 SDL 渲染器与系统窗口报告的尺寸。详细日志开启后再插拔底座，也可记录切换结果。
 
 ### 关于 emuMMC
 
@@ -172,6 +181,7 @@ SD:/switch/qqmusic/cache/
 ```
 src/
   main.cpp       入口：服务初始化、主循环
+  display.cpp    底座与掌机切换、输出尺寸检查、字体与图标
   ui.cpp/.hpp    界面、手柄操作、后台任务调度
   api.cpp/.hpp   QQ 音乐接口（搜索/歌单/推荐/歌词/直链/扫码）
   http.cpp/.hpp  libcurl 封装、cookie 罐、下载
@@ -219,4 +229,5 @@ g++ -std=c++17 -Itests/mock -Isrc tests/audio.cpp src/audio_out.cpp src/util.cpp
 g++ -std=c++17 -Isrc tests/listening.cpp src/cache.cpp src/util.cpp -o "$tmp/listening"
 (cd "$tmp" && ./queue && ./audio && ./listening)
 python3 tests/nro_smoke.py
+python3 tests/display.py
 ```
