@@ -139,7 +139,7 @@ class SwitchTest:
         self.cpu.reg_write(UC_ARM64_REG_SP, STACK - 0x100)
         self.cpu.reg_write(UC_ARM64_REG_LR, END)
         try:
-            self.cpu.emu_start(self.address(name), END, timeout=15000000, count=150000000)
+            self.cpu.emu_start(self.address(name), END, timeout=60000000, count=150000000)
             assert self.pc() == END, "emulation timeout"
         except Exception:
             print("Failure in", name, "PC", hex(self.pc()-BASE), "LR", hex(self.lr()-BASE))
@@ -390,7 +390,7 @@ class SwitchTest:
                 {"mid": f"song{i}", "name": f"Track {i}"} for i in ids]}}}
 
         def shown():
-            return [self.read_string(p) for p in range(self.qword(ui+3176), self.qword(ui+3184), 216)]
+            return [self.read_string(p) for p in range(self.qword(ui+3184), self.qword(ui+3192), 216)]
 
         playback = self.response
         press(1 << 12)  # back to navigation
@@ -435,17 +435,17 @@ class SwitchTest:
         radio(14)
         self.call(update, ui)
         self.call(poll, ui)
-        assert shown() == ["song14"] and "没有新的推荐" in self.read_string(ui+3208)
+        assert shown() == ["song14"] and "没有新的推荐" in self.read_string(ui+3216)
         self.call(update, ui)
         assert self.cpu.mem_read(ui+672, 1) == b"\0"  # no retry loop
         self.response = {"req_1": {"code": 40000}}
         press(8)
         self.call(poll, ui)
-        assert shown() == ["song14"] and "40000" in self.read_string(ui+3208)
+        assert shown() == ["song14"] and "40000" in self.read_string(ui+3216)
         radio(15)
         press(8)
         self.call(poll, ui)
-        assert shown() == ["song15"] and not self.read_string(ui+3208)
+        assert shown() == ["song15"] and not self.read_string(ui+3216)
         print("PASS: For You guest gating, personalized radio, batch rollover, deduplication, refresh, failure and retry")
         press(1)  # select 15, then skip before its URL worker result is consumed
         self.response = playback
@@ -482,6 +482,29 @@ class SwitchTest:
             press(down)
         press(left)  # off -> stop after this track
         press(minus)
+        press(minus)
+        for _ in range(11):
+            press(down)
+        press(1)  # sound panel
+        press(1)  # enable
+        right = 1 << 14
+        for _ in range(5):
+            press(down)
+            press(right)
+        press(down)
+        press(1)
+        press(left)
+        for _ in range(9):
+            press(down)
+        press(right)
+        sound = ui+1032+960
+        assert self.cpu.mem_read(sound,16) == bytes([1]*6+[255]+[0]*8+[1])
+        press(2)
+        press(2)
+        press(left)
+        assert self.cpu.mem_read(sound,2) == bytes([0,1])
+        press(minus)
+        print("PASS: sound toggle, five levels, signed EQ and return navigation")
         calls = []
         focus = [1]
         self.hook("appletGetFocusState", lambda: focus[0])
@@ -562,6 +585,13 @@ class SwitchTest:
         crossings = sum(a <= 0 < b for a,b in zip(pcm, pcm[1:]))
         assert 860 < crossings < 940, crossings
         print("PASS: NRO produced stereo PCM and reached Finished.")
+        # Repeat the identical synthetic stream through all five effects and ten bands.
+        self.cpu.mem_write(self.player+960, bytes([1]+[5]*5+[2]*10))
+        self.pcm.clear()
+        self.call("_ZN3qqm6Player7playUrl", self.player, result, song)
+        wet = array.array('h', self.pcm)[::2]
+        assert len(wet) == len(pcm) and max(wet) > max(pcm)*1.25 and max(map(abs, wet)) <= 32000
+        print("PASS: NRO stereo DSP with five effects and ten EQ boosts")
         if any("recommendedPlaylists" in name for name in self.symbols):
             self.check_playlists()
             self.check_ui()

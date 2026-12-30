@@ -236,7 +236,7 @@ private:
     bool waiting_for_batch_ = false;
     bool login_for_you_ = false;
 
-    enum class Panel { Closed, Options, Queue, Recent, Info };
+    enum class Panel { Closed, Options, Queue, Recent, Info, Sound, Bands };
     Panel panel_ = Panel::Closed;
     int capacity_choice_ = 0;
     int choice_ = 0, row_ = 0, custom_ = 20, preset_ = 0;

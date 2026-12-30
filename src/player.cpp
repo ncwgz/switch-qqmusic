@@ -497,6 +497,7 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, const std::string &ki
     resampler.configure(dec->sourceRate(),48000,2);
     if (active_) resampler = std::move(active_->resampler);
     std::vector<int16_t> pcm(2048), out(8192*2);
+    std::vector<float> mix(out.size());
     Effects effects;
     bool started = false;
     int64_t frames = active_ ? active_->used : 0;
@@ -525,6 +526,12 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, const std::string &ki
             produced = resampler.process(pcm.data(),got,out.data(),8192);
         }
         float gain = normalize ? info.gain : 1.f;
+        SoundSettings sound;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            sound = sound_;
+        }
+        for (size_t i=0;i<produced*2;++i) mix[i] = out[i]*gain;
         if (crossfade && dur_ms_ > 0 && frames+(int64_t)produced > dur_ms_*48-96000) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (ready_ && ready_->head.size()/2 > 96000) {
@@ -534,15 +541,14 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, const std::string &ki
                     if (frames+(int64_t)i < dur_ms_*48-96000) continue;
                     float t = p.used/96000.f;
                     for (int c=0;c<2;++c) {
-                        auto &v = out[i*2+c];
-                        v = (int16_t)std::clamp(v*gain*(1-t)+p.head[p.used*2+c]*nextGain*t,-32768.f,32767.f);
+                        auto &v = mix[i*2+c];
+                        v = v*(1-t)+p.head[p.used*2+c]*nextGain*t;
                     }
                     ++p.used;
                 }
-                gain = 1;
             }
         }
-        effects.apply(out.data(),produced,eq,gain*sleepGain.load());
+        effects.apply(mix.data(),out.data(),produced,sound,sleepGain.load());
         for (size_t offset=0; offset<produced && !cancel_;) {
             size_t chunk = std::min<size_t>(1024,produced-offset);
             if (!audio_.waitForBuffer(60)) continue;

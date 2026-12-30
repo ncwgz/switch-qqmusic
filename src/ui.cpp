@@ -1309,7 +1309,7 @@ void Ui::drawNav() {
     snprintf(vol, sizeof(vol), "音量 %d%%", (int)(player_.volume() * 100));
     text(24, by, vol, kDim, font_xs_);
     text(24, by + 22, "ZL / ZR 调节", kDim, font_xs_);
-    text(24, by + 46, hd_ ? "v0.6.0  ·  1080p" : "v0.6.0  ·  720p", kSub, font_xs_);
+    text(24, by + 46, hd_ ? "v0.7.0-dev  ·  1080p" : "v0.7.0-dev  ·  720p", kSub, font_xs_);
 }
 
 void Ui::drawTopBar(const std::string &title) {
@@ -1956,7 +1956,7 @@ namespace qqm {
 namespace {
 constexpr int kLimits[] = {0,256,512,1024,2048};
 constexpr int kTimers[] = {0,15,30,45,60,90,-1};
-constexpr const char *kPresets[] = {"关闭","低音增强","人声","明亮"};
+constexpr const char *kEffects[] = {"清晰度","环境混响","立体声扩展","动态增强","低音增强"};
 enum Option {
     Queue, Details, Recent, Next, Append, Timer, Custom, Fade, Gapless, Blend,
     Normalize, Equalizer, Capacity, OptionCount
@@ -1982,7 +1982,6 @@ void Ui::saveProfile() {
     listening_.volume = (int)std::round(player_.volume()*100);
     listening_.quality = (int)player_.quality();
     listening_.offline = queue_offline_;
-    listening_.eq = player_.eq;
     listening_.normalize = player_.normalize;
     listening_.seamless = player_.seamless;
     listening_.crossfade = player_.crossfade;
@@ -2008,7 +2007,7 @@ void Ui::loadProfile() {
         player_.setQuality((Quality)listening_.quality);
     queue_offline_ = listening_.offline;
     player_.adjustVolume(listening_.volume/100.f-player_.volume());
-    player_.eq = listening_.eq;
+    player_.setSound(listening_.sound);
     player_.normalize = listening_.normalize;
     player_.seamless = listening_.seamless;
     player_.crossfade = listening_.crossfade;
@@ -2115,7 +2114,8 @@ bool Ui::panelInput(u64 down, bool up, bool dn, bool left, bool right) {
     }
     if (panel_ == Panel::Closed) return false;
     if (down & HidNpadButton_B) {
-        panel_ = panel_ == Panel::Options ? Panel::Closed : Panel::Options;
+        if (panel_ == Panel::Bands) { panel_ = Panel::Sound; row_ = 6; }
+        else panel_ = panel_ == Panel::Options ? Panel::Closed : Panel::Options;
         confirm_clear_ = false;
         return true;
     }
@@ -2164,7 +2164,13 @@ bool Ui::panelInput(u64 down, bool up, bool dn, bool left, bool right) {
                 player_.cancelPrepared();
                 break;
             case Normalize: player_.normalize = !player_.normalize; break;
-            case Equalizer: player_.eq = (player_.eq+4+change)%4; break;
+            case Equalizer:
+                if (accept) { panel_ = Panel::Sound; row_ = 0; }
+                else {
+                    listening_.sound.enabled = !listening_.sound.enabled;
+                    player_.setSound(listening_.sound);
+                }
+                break;
             case Capacity:
                 if (accept) {
                     listening_.capacity = capacity_choice_;
@@ -2173,6 +2179,23 @@ bool Ui::panelInput(u64 down, bool up, bool dn, bool left, bool right) {
                 } else capacity_choice_ = (capacity_choice_+change+5)%5;
                 break;
         }
+        return true;
+    }
+    if (panel_ == Panel::Sound || panel_ == Panel::Bands) {
+        auto &s = listening_.sound;
+        bool bands = panel_ == Panel::Bands;
+        row_ = std::clamp(row_+int(dn)-int(up),0,bands ? 9 : 6);
+        if (!bands && row_ == 6) {
+            if (accept) { panel_ = Panel::Bands; row_ = 0; }
+            return true;
+        }
+        if (!bands && !row_) {
+            if (accept || left || right) s.enabled = !s.enabled;
+        } else if (left || right) {
+            auto &v = bands ? s.db[row_] : s.level[row_-1];
+            v = std::clamp(v+change,bands ? -12 : 0,bands ? 12 : 10);
+        } else return true;
+        player_.setSound(s);
         return true;
     }
     if (panel_ == Panel::Info) return true;
@@ -2230,7 +2253,8 @@ void Ui::drawPanel() {
     clear(kBg);
     bool queue = panel_ == Panel::Queue, recent = panel_ == Panel::Recent;
     bool options = panel_ == Panel::Options;
-    const char *title = queue ? "播放队列" : recent ? "最近播放" : options ? "播放选项" : "音频详情";
+    bool sound = panel_ == Panel::Sound, bands = panel_ == Panel::Bands;
+    const char *title = sound ? "音效增强" : bands ? "均衡器" : queue ? "播放队列" : recent ? "最近播放" : options ? "播放选项" : "音频详情";
     text(86,50,title,kText,font_l_);
     text(936,56,sleepText(),kGold,font_s_);
     std::string hint = "B 返回    − 关闭";
@@ -2252,11 +2276,25 @@ void Ui::drawPanel() {
             {"无缝播放",player_.crossfade ? "交叉淡化中" : toggle(player_.seamless)},
             {"交叉淡化",player_.crossfade ? "2 秒" : "关闭"},
             {"ReplayGain 音量标准化",player_.normalize ? "使用曲目增益标签" : "关闭"},
-            {"均衡器",kPresets[player_.eq]},
+            {"音效增强",std::string(toggle(listening_.sound.enabled))+"    A 调整音效与均衡器"},
             {"音频缓存上限",limit ? jint(limit)+" MiB" : "不限"}
         };
         hint = "↑↓ 选择    ← → 调整    A 确认    "+hint;
         if (choice_ == Capacity) hint = "← → 调整    A 应用并自动清理最早的缓存    B 返回";
+    } else if (sound || bands) {
+        const auto &s = listening_.sound;
+        if (bands) {
+            for (int i=0;i<10;++i)
+                rows.push_back({jint(SoundSettings::hz[i])+" Hz",
+                    (s.db[i]>0 ? "+" : "")+jint(s.db[i])+" dB"});
+        } else {
+            rows.push_back({"音效增强",toggle(s.enabled)});
+            for (int i=0;i<SoundSettings::Count;++i)
+                rows.push_back({kEffects[i],jint(s.level[i])+" / 10"});
+            rows.push_back({"10 段均衡器","A 调整"});
+        }
+        hint = (s.enabled ? "防削波已开启" : "音效已关闭，调整将在开启后生效")+
+               std::string("    ↑↓ 选择    ← → 调整    ")+hint;
     } else if (panel_ == Panel::Info) {
         auto info = queue_active_ ? player_.info() : AudioInfo{};
         const std::string unknown = "未知";
@@ -2275,9 +2313,9 @@ void Ui::drawPanel() {
         hint = (queue ? "A 播放    ← → 移动    X 移除    Y 清空    " : "A 从此处播放    ")+hint;
     }
     int count = queue ? queue_.size() : recent ? listening_.recent.size() : rows.size();
-    int cursor = count ? std::min(count-1,options ? choice_ : queue || recent ? row_ : 0) : 0;
+    int cursor = count ? std::min(count-1,options ? choice_ : queue || recent || sound || bands ? row_ : 0) : 0;
     if (!count) textCenter(640,306,"暂无歌曲",kSub,font_m_);
-    else if (queue || recent || options)
+    else if (queue || recent || options || sound || bands)
         text(310,58,jint(cursor+1)+" / "+jint(count),kSub,font_s_);
     int begin = std::clamp(cursor-3,0,std::max(0,count-8));
     for (int i=begin;i<std::min(begin+8,count);++i) {

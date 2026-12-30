@@ -29,16 +29,20 @@ int main() {
     state.resume=11399;
     state.volume=64;
     state.quality=1;
-    state.eq=3;
+    state.sound.enabled=true;
+    state.sound.level[4]=7;
+    state.sound.db[9]=-11;
     state.crossfade=true;
     assert(state.write("guest",q) && state.write("guest",q));
     PlayQueue copy(55);
     assert(!restored.read("other",copy));
     assert(restored.read("guest",copy));
-    assert(restored.volume==64 && restored.resume==11399 && restored.eq==3 &&
+    assert(restored.volume==64 && restored.resume==11399 && restored.sound.enabled && restored.sound.level[4]==7 && restored.sound.db[9]==-11 &&
            restored.quality==1 && restored.crossfade && restored.recent.size()==2);
     assert(copy.mode()==PlayMode::Shuffle && copy.current().name==b.name && copy.current().id==b.id);
     for (size_t i=0; i<q.size(); ++i) assert(copy.at(i).mid==q.at(i).mid);
+    std::ofstream("guest")<<"[1,0,0,0,0,0,0,64,1,3,0,1,0,0,1,0]\n";
+    assert(restored.read("guest",copy) && !restored.sound.enabled && !restored.sound.db[9]);
     std::ofstream("guest")<<"[1,100";
     assert(!restored.read("guest",copy));
     std::cout<<"PASS: insert, move, remove, shuffle order, history deduplication, resume, settings and truncated state\n";
@@ -53,11 +57,7 @@ int main() {
     std::string tag="REPLAYGAIN_TRACK_GAIN=-6.00 dB";
     auto gain=trackGain((const unsigned char*)tag.data(),tag.size());
     assert(gain>.5f && gain<.51f);
-    Effects e;
-    int16_t samples[4]={30000,-30000,1234,5678};
-    e.apply(samples,2,1,2);
-    assert(samples[0]==32767 && samples[1]==-32768 && samples[2]>2468);
-    std::cout<<"PASS: deadline, end-of-track, cancellation, fade, ReplayGain and EQ clipping\n";
+    std::cout<<"PASS: deadline, end-of-track, cancellation, fade and ReplayGain\n";
 
     std::filesystem::create_directories(kCacheAudioDir);
     CacheIndex cache;

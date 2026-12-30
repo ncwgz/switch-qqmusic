@@ -1,5 +1,6 @@
 #pragma once
 #include "play_queue.hpp"
+#include "effects.hpp"
 #include "util.hpp"
 #include <cstdio>
 
@@ -22,7 +23,8 @@ struct SleepTimer {
 struct Listening {
     std::vector<Song> recent;
     int64_t resume = 0;
-    int volume = 75, quality = 2, eq = 0, capacity = 0;
+    int volume = 75, quality = 2, capacity = 0;
+    SoundSettings sound;
     bool offline = false, seamless = true, crossfade = false, normalize = false, fade = true;
 
     void remember(const Song &s) {
@@ -41,10 +43,14 @@ struct Listening {
         FILE *f = fopen(tmp.c_str(),"wb");
         if (!f) return false;
         auto line = [&](const std::string &s) { return fprintf(f,"%s\n",s.c_str()) > 0; };
-        bool ok = line(jarr({jint(1),jint(queue.size()),jint(queue.position()),jint((int)queue.mode()),
+        std::vector<std::string> header = {jint(1),jint(queue.size()),jint(queue.position()),jint((int)queue.mode()),
                    jint(queue.fromForYou()),jint(resume),jint(offline),jint(volume),jint(quality),
-                   jint(eq),jint(capacity),jint(seamless),jint(crossfade),jint(normalize),jint(fade),
-                   jint(recent.size())}));
+                   jint(0),jint(capacity),jint(seamless),jint(crossfade),jint(normalize),jint(fade),
+                   jint(recent.size()),jint(sound.enabled)};
+        // Keep legacy preset slot 9 neutral and append manual controls.
+        for (int v : sound.level) header.push_back(jint(v));
+        for (int v : sound.db) header.push_back(jint(v));
+        bool ok = line(jarr(header));
         for (size_t i=0; ok && i<queue.size(); ++i) ok = line(encode(queue.at(i)));
         for (auto &s : recent) ok = ok && line(encode(s));
         if (fclose(f) || !ok) return false;
@@ -94,7 +100,10 @@ struct Listening {
         offline = j.num("6");
         volume = std::clamp<int>(j.num("7"),0,100);
         quality = std::clamp<int>(j.num("8"),0,2);
-        eq = std::clamp<int>(j.num("9"),0,3);
+        sound.enabled = j.num("16") == 1;
+        int index = 17;
+        for (auto &v : sound.level) v = std::clamp<int64_t>(j.num(jint(index++)),0,10);
+        for (auto &v : sound.db) v = std::clamp<int64_t>(j.num(jint(index++)),-12,12);
         capacity = std::clamp<int>(j.num("10"),0,4);
         seamless = j.num("11");
         crossfade = j.num("12");

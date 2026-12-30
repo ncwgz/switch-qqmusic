@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "effects.hpp"
 #include "api.hpp"
 #include "audio_out.hpp"
 #include "decoder.hpp"
@@ -140,8 +141,12 @@ private:
     void loadNext();
     void joinLoader();
     void storeFile(const std::vector<unsigned char> &bytes, const Song &song, const std::string &kind);
+    SoundSettings sound_;
 public:
-    std::atomic<int> eq{0};
+    void setSound(const SoundSettings &s) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sound_ = s;
+    }
     std::atomic<bool> normalize{false}, seamless{true}, crossfade{false};
     std::atomic<float> sleepGain{1};
 };

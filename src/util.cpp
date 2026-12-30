@@ -49,7 +49,7 @@ bool setVerboseLog(bool enabled) {
     g_verbose = fopen("sdmc:/switch/qqmusic/logs/verbose.log", "wb");
     if (!g_verbose) return false;
     g_verbose_start = nowSeconds();
-    if (fprintf(g_verbose, "switch-qqmusic 0.6.0 | elapsed ms | diagnostic capture\n") < 0 ||
+    if (fprintf(g_verbose, "switch-qqmusic 0.7.0-dev | elapsed ms | diagnostic capture\n") < 0 ||
         fflush(g_verbose) != 0) {
         fclose(g_verbose);
         g_verbose = nullptr;

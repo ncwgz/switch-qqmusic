@@ -29,3 +29,16 @@ g++ -std=c++17 -Isrc tests/queue.cpp -o /tmp/qqm-queue-test
 g++ -std=c++17 -Itests/mock -Isrc tests/audio.cpp src/audio_out.cpp src/util.cpp -o /tmp/qqm-audio-test
 /tmp/qqm-audio-test
 ```
+
+## Sound controls and listening profiles
+
+Run the profile test in a temporary directory because it creates local cache files.
+The DSP test uses synthetic tones and impulses at 48 kHz. The NRO smoke test also
+drives the sound and EQ menus using emulated controller input.
+
+```sh
+g++ -std=c++17 -O2 -Isrc tests/effects.cpp -o /tmp/qqm-effects
+/tmp/qqm-effects
+g++ -std=c++17 -Itests/mock -Isrc tests/listening.cpp src/cache.cpp src/util.cpp -o /tmp/qqm-listening
+(cd "$(mktemp -d)" && /tmp/qqm-listening)
+```
