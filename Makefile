@@ -12,7 +12,7 @@ endif
 
 APP_TITLE      := QQ音乐
 APP_AUTHOR     := YG
-APP_VERSION    := 0.5.0
+APP_VERSION    := 0.6.0
 
 TARGET         := switch-qqmusic
 BUILD          := build
@@ -34,7 +34,7 @@ LDFLAGS        := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(n
 LIBS           := -lSDL2_ttf -lharfbuzz -lfreetype -lpng16 -lz -lbz2 \
                   -lSDL2 -lEGL -lglapi -ldrm_nouveau \
                   -lcurl -lmbedtls -lmbedx509 -lmbedcrypto \
-                  -lnx -lm
+                  -lavformat -lavcodec -lswresample -lavutil -ldav1d -lbz2 -lz -lnx -lm
 
 LIBDIRS        := $(PORTLIBS) $(LIBNX)
 

@@ -13,7 +13,8 @@
 #include "cache.hpp"
 #include "cover.hpp"
 #include "player.hpp"
-#include "play_queue.hpp"
+#include "listening.hpp"
+#include <set>
 
 namespace qqm {
 
@@ -54,6 +55,8 @@ enum TaskKind {
     kTaskLyric,
     kTaskSongUrl,
     kTaskForYou,
+    kTaskLikes,
+    kTaskHeart,
 };
 
 struct Async {
@@ -230,6 +233,32 @@ private:
     bool for_you_ready_ = false;  // A fresh batch is available for the next radio transition.
     bool waiting_for_batch_ = false;
     bool login_for_you_ = false;
+
+    enum class Panel { Closed, Options, Queue, Recent, Info };
+    Panel panel_ = Panel::Closed;
+    int capacity_choice_ = 0;
+    int choice_ = 0, row_ = 0, custom_ = 20, preset_ = 0;
+    bool confirm_clear_ = false, remembered_ = false, ignored_url_ = false;
+    Listening listening_;
+    SleepTimer sleep_;
+    std::string profile_;
+    double last_save_ = 0, media_retry_ = 0;
+    std::set<std::string> liked_;
+    bool likes_ready_ = false, sync_likes_ = false;
+    AppletHookCookie hook_{};
+    bool awake_ = false, hooked_ = false;
+
+    void loadProfile();
+    void saveProfile();
+    void stopQueue();
+    void tickListening();
+    void trimCache();
+    void media(bool enabled);
+    void toggleLike();
+    const Song *selected() const;
+    std::string sleepText() const;
+    void drawPanel();
+    bool panelInput(u64 down, bool up, bool dn, bool left, bool right);
 };
 
 } // namespace qqm

@@ -35,6 +35,13 @@ class Fixture(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         ck = self.headers.get('Cookie', '')
         assert 'partial' not in ck
+        if path == '/aac':
+            assert not ck
+            data = self.server.aac
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
         if path == '/file':
             assert not ck and self.path == '/file?private=test_link'
             host = self.headers['Host']
@@ -94,6 +101,11 @@ class Fixture(BaseHTTPRequestHandler):
             assert 'qm_keyst=test_music' in ck
             request = payload.get('req_1') or payload['req_2']
             method = request['method']
+            if method in ('AddSonglist','DelSonglist'):
+                assert request['module'] == 'music.musicasset.PlaylistDetailWrite'
+                assert request['param'] == dict(dirId=201,tid=0,bFmtUtf8=True,v_songInfo=[dict(songId=77,songType=5)])
+                code = 0 if method == 'AddSonglist' else 1
+                return self.respond(200,json.dumps(dict(code=0,req_1=dict(code=0,data=dict(retCode=code)))))
             if method == 'DoSearchForQQMusicDesktop':
                 return self.respond(200, '{"req_1":{"code":0,"data":{"body":{"song":{"list":[]}}}}}')
             if method == 'GetPlaylistByUin':
@@ -174,6 +186,8 @@ class Fixture(BaseHTTPRequestHandler):
             if track == 'test_http':
                 return self.respond(503, '<html>test_private_html</html>')
             url = 'file?private=test_link' if track == 'test_track' else ''
+            if track == 'test_aac' and request['param']['filename'] == ['C400test_aac.m4a']:
+                url = 'https://backup.invalid/aac'
             item_code = 104003 if track == 'test_item_error' else 0
             return self.respond(200, json.dumps({'code': 0, 'req_1': {'code': 0, 'data': {
                 'midurlinfo': [{'result': item_code, 'purl': url}],
@@ -188,10 +202,12 @@ def run():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         binary = work / 'login'
+        import shlex
+        flags = shlex.split(os.environ.get('FFMPEG_FLAGS', '-lavformat -lavcodec -lswresample -lavutil'))
         subprocess.run(['g++', '-std=c++17', '-Isrc', 'tests/login.cpp', 'src/api.cpp',
                         '-Itests/mock', '-Ithird_party', '-pthread', 'src/player.cpp', 'src/stream.cpp',
-                        'src/decoder.cpp', 'src/audio_out.cpp', 'src/cache.cpp', 'src/util.cpp', 'src/http.cpp', '-Wl,--wrap=curl_easy_perform',
-                        '-lcurl', '-o', binary], cwd=root, check=True)
+                        'src/decoder.cpp', 'src/aac.cpp', 'src/audio_out.cpp', 'src/cache.cpp', 'src/util.cpp', 'src/http.cpp', '-Wl,--wrap=curl_easy_perform',
+                        '-lcurl', *flags, '-o', binary], cwd=root, check=True)
         (work / 'romfs:').mkdir()
         logs = work / 'sdmc:/switch/qqmusic/logs'
         logs.mkdir(parents=True)
@@ -213,6 +229,10 @@ def run():
             server.tone = subprocess.check_output([
                 'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=2',
                 '-ac', '2', '-b:a', '128k', '-f', 'mp3', 'pipe:1'])
+            for ext, fmt in [('m4a','ipod'),('aac','adts'),('flac','flac')]:
+                subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','sine=frequency=800:sample_rate=44100:duration=4',
+                                '-ac','2','-metadata','REPLAYGAIN_TRACK_GAIN=-6 dB','-f',fmt,work/('fixture.'+ext)],check=True)
+            server.aac = (work/'fixture.m4a').read_bytes()
             server.socket = ctx.wrap_socket(server.socket, server_side=True)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
@@ -221,6 +241,7 @@ def run():
                 assert b'test_' not in result.stdout and b'ptsigx=' not in result.stdout
                 print(result.stdout.decode(), result.stderr.decode())
                 result.check_returncode()
+                assert (logs.parent / 'cache/audio/stream.m4a').read_bytes() == server.aac
                 assert server.radio == 8
                 assert server.requests == ['example.invalid', 'backup.invalid', 'example.invalid', 'backup.invalid']
                 assert (logs.parent / 'cache/audio/fallback.mp3').read_bytes() == server.tone

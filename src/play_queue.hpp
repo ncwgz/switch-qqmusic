@@ -39,6 +39,47 @@ public:
         return "列表循环";
     }
 
+    const Song &at(size_t i) const { return songs_[order_.at(i)]; }
+    const Song *upcoming() const {
+        if (!size() || needsBatch()) return nullptr;
+        if (mode_ == PlayMode::Single) return &current();
+        if (cursor_+1 == size() && mode_ == PlayMode::Shuffle) return nullptr;
+        return &at((cursor_+1) % size());
+    }
+    void restore(std::vector<Song> songs, size_t index, PlayMode mode, bool radio) {
+        songs_ = std::move(songs);
+        order_.resize(size());
+        for_you_ = radio;
+        mode_ = !radio && mode == PlayMode::Radio ? PlayMode::List : mode;
+        previous_.clear();
+        std::iota(order_.begin(), order_.end(), size_t{0});
+        cursor_ = index < size() ? index : 0;
+    }
+    void jump(size_t index) { if (index < size()) cursor_ = index; }
+    void insert(Song song, bool next) {
+        previous_.clear();
+        order_.insert(next && size() ? order_.begin()+cursor_+1 : order_.end(), size());
+        songs_.push_back(std::move(song));
+    }
+    void move(size_t from, size_t to) {
+        if (from >= size() || to >= size()) return;
+        previous_.clear();
+        auto active = order_[cursor_], id = order_[from];
+        order_.erase(order_.begin()+from);
+        order_.insert(order_.begin()+to, id);
+        cursor_ = std::find(order_.begin(),order_.end(),active) - order_.begin();
+    }
+    void erase(size_t index) {
+        if (index >= size()) return;
+        previous_.clear();
+        auto id = order_[index];
+        order_.erase(order_.begin()+index);
+        songs_.erase(songs_.begin()+id);
+        for (auto &i : order_) if (i > id) --i;
+        if (index < cursor_) --cursor_;
+        if (cursor_ >= size()) cursor_ = 0;
+    }
+
     void cycleMode() {
         switch (mode_) {
             case PlayMode::Radio: mode_ = PlayMode::List; break;

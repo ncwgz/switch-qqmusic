@@ -71,6 +71,68 @@ int main() {
             play("missing", playback, false);
             playback.url = "https://backup.invalid/file?private=test_link";
             play("primary", playback, true);
+            auto like = qqm::QQMusicApi::parseSong(R"({"songid":77,"songmid":"a","type":5})");
+            assert(api.setLiked(like,true,error) && error.empty());
+            assert(!api.setLiked(like,false,error) && !error.empty());
+            song.mid = "test_aac";
+            auto fallback = api.songUrl(song,qqm::Quality::Standard);
+            assert(fallback.ok() && fallback.format == "aac");
+            play("stream",fallback,true);
+            auto info = player.info();
+            assert(info.kind == "m4a" && info.rate == 44100 && info.channels == 2 && info.kbps > 0);
+            play("stream",fallback,true);
+            assert(player.currentIsCached());
+            for (auto ext : {"m4a","aac","flac"}) {
+                FILE *f = fopen((std::string("fixture.")+ext).c_str(),"rb");
+                assert(f);
+                fseek(f,0,SEEK_END);
+                std::vector<unsigned char> data(ftell(f));
+                rewind(f);
+                assert(fread(data.data(),1,data.size(),f)==data.size());
+                fclose(f);
+                assert(qqm::Decoder::sniff(data) == ext);
+                std::unique_ptr<qqm::Decoder> d(qqm::createStreamDecoder(ext,nullptr));
+                assert(d && d->open(std::move(data)));
+                int16_t pcm[2048];
+                assert(d->read(pcm,1024)==1024 && d->seekMs(2000) && d->read(pcm,1024)==1024);
+                if (std::string(ext)=="flac") assert(d->bits()==16);
+            }
+            std::cout << "Likes, AAC fallback, streaming, cache, seek and FLAC depth tests passed\n";
+            // Two local four-second tracks. Check PCM frame counts and that the
+            // output queue is still live at the boundary, not just a flag.
+            paceAudio = true;
+            auto waitEnd = [&] {
+                for (int trial=0; trial<2000; ++trial) {
+                    if (player.finished()) return;
+                    svcSleepThread(1000000);
+                }
+                assert(false);
+            };
+            for (bool blend : {false,true}) {
+                player.crossfade = blend;
+                submittedFrames = 0;
+                song.mid = "stream";
+                player.playFile("fixture.flac",song);
+                player.prepare(song,true);
+                waitEnd();
+                assert(queued.size()>0 && player.playPrepared(song));
+                waitEnd();
+                assert(queued.empty());
+                size_t expected = (blend ? 6 : 8)*48000;
+                assert(submittedFrames+1500>expected && submittedFrames<expected+1500);
+            }
+            player.crossfade = false;
+            player.playFile("fixture.flac",song);
+            player.prepare(song,true);
+            player.cancelPrepared();
+            waitEnd();
+            assert(!player.playPrepared(song) && queued.empty());
+            player.resumeAt(2000);
+            submittedFrames = 0;
+            player.playFile("fixture.flac",song);
+            waitEnd();
+            assert(submittedFrames>95000 && submittedFrames<97000);
+            std::cout << "Preload, gapless handoff, two-second overlap, cancellation and resume tests passed\n";
             player.shutdown();
             std::cout << "HTTP 404, alternate, cache and direct stream tests passed\n";
             for (const char *scenario : {"missing", "invalid", "top_error", "item_error", "empty", "http"}) {

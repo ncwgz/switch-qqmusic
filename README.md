@@ -5,8 +5,9 @@
 - 扫码登录（手机 QQ 扫屏幕二维码）
 - 猜你喜欢（For You）个性化电台，支持换一批和连续推荐
 - 多语言搜索 / 推荐歌单 / 我的歌单 / 队列播放
-- 后台播放，无损 FLAC 与 320K/128K MP3，按可用档自动降档
-- 播放页滚动歌词（含翻译）
+- 应用内连续播放，支持 FLAC、320K/128K MP3、AAC / M4A
+- 播放页滚动歌词（含翻译）、红心收藏、音源信息和前台播放亮屏
+- 编辑队列、最近播放、断点续播、睡眠定时、均衡器和可选交叉淡化
 - 音频缓存到 SD 卡，二次播放不耗流量
 
 不做 K 歌、评论、MV、社交。
@@ -30,7 +31,7 @@
 
 ```bash
 # 需要 devkitPro + devkitA64
-dkp-pacman -S switch-dev switch-sdl2 switch-sdl2_ttf switch-curl switch-mbedtls
+dkp-pacman -S switch-dev switch-sdl2 switch-sdl2_ttf switch-curl switch-mbedtls switch-ffmpeg switch-libpng switch-zlib
 make -j$(nproc)
 ```
 
@@ -49,7 +50,7 @@ make -j$(nproc)
    - **应用模式**。按住 **R 肩键**，从 HOME 菜单启动一款自己已安装且能正常运行的游戏。如果出现用户选择画面，继续按住 R，直到看到 hbmenu 再松开。确认右上角没有红色的 `Applet Mode` 提示。
    - **小程序模式**。按默认配置打开相册即可进入 hbmenu。
 
-以上按键基于 [Atmosphère 默认配置](https://github.com/Atmosphere-NX/Atmosphere/blob/master/config_templates/override_config.ini)。若配置过快捷键，请以 SD 卡上 `atmosphere/config/override_config.ini` 的 `override_any_app_key` 为准。当前安装包只包含 NRO，不会在 HOME 菜单生成独立图标。
+以上按键基于 [Atmosphère 默认配置](https://github.com/Atmosphere-NX/Atmosphere/blob/master/config_templates/override_config.ini)。若配置过快捷键，请以 SD 卡上 `atmosphere/config/override_config.ini` 的 `override_any_app_key` 为准。客户端 ZIP 不会在 HOME 菜单生成独立图标。另有[转发器开发组件](FORWARDER.md)，尚无可安装的独立入口。
 
 程序首次运行会自己创建：
 
@@ -83,7 +84,9 @@ SD:/switch/qqmusic/cache/
 | 方向键 | 移动光标。播放页左右切歌，首页按右进入推荐歌单 |
 | A | 确认 / 播放或暂停 / 打开软键盘 |
 | B | 返回 |
-| + | 暂停 / 继续 |
+| + | 暂停 / 继续，启动后继续上次播放 |
+| − | 打开或关闭播放选项 |
+| 按下右摇杆（R3） | 喜欢或取消喜欢选中的歌曲 |
 | L / R | 快退 / 快进 10 秒 |
 | ZL / ZR | 音量 −/+ |
 | X | 切换播放页。没有队列时进入设置，缓存页为删除 |
@@ -106,7 +109,21 @@ SD:/switch/qqmusic/cache/
 
 ---
 
-## 五、设置项
+## 五、v0.6.0 播放选项
+
+按 **−** 打开菜单。上下选择，左右调整，A 执行，B 返回。首次使用建议在应用模式下测试。
+
+- **播放队列**会定位当前歌曲。按 A 从光标位置播放，左右移动歌曲，X 移除，连续按两次 Y 清空。要插入新歌，先在搜索结果、歌单或猜你喜欢里选中歌曲，再按 − 选择“下一首播放”或“添加到队尾”。单曲循环仍会重复当前歌曲。
+- **音频详情**显示实际解码格式、采样率、声道、文件大小和输出规格。平均码率按文件大小和时长估算，未收齐时可能未知。先使用已有缓存，改变目标音质不会重新下载已有缓存。
+- **收藏**会读取当前账号的“我喜欢”。按 R3 时只在服务器确认写入后更新。旧缓存如果缺少数字歌曲编号，请从搜索结果操作。
+- **最近播放**保留最近 100 首，按账号保存队列、播放位置和偏好。每 30 秒播放时间及正常退出时保存。重启后按 + 继续或按 X 查看队列。SD 卡上的 `listening-*.jsonl` 包含私人听歌记录，请勿分享。音频缓存由本机账号共用。
+- **睡眠定时**支持 15、30、45、60、90 分钟或播完本曲停止。左右切到“关闭”即可取消。自定义定时可选 1 到 720 分钟，按 A 开始。定时可选择最后 10 秒淡出，暂停期间倒计时继续。
+- **播放亮屏**只在前台播放时请求系统禁止自动变暗和自动休眠。暂停、停止或切到后台时释放请求。仍可手动休眠。
+- **无缝播放**默认开启。预计剩余 20 秒时准备下一首，单曲预载上限 12 MiB。交叉淡化默认关闭，启用后混合约 2 秒。预载过大、未完成、曲长未知、随机换轮或电台换批等情况可能有间隔。曲长估计和音源自带静音也会影响衔接。
+- **ReplayGain**仅使用可识别的曲目增益标签，未检测到时保留原音量。均衡器提供低音增强、人声、明亮三种预设。
+- **音频缓存上限**默认不限，可选择 256、512、1024、2048 MiB。按 A 应用会自动删除较旧的缓存，跳过当前及待播曲目、写入中的临时文件。受保护的文件可能造成暂时超限。
+
+### 常规设置
 
 - **QQ 扫码登录** — 重新登录
 - **切换音质** — 无损 / 320K / 128K，自动降档
@@ -120,7 +137,7 @@ SD:/switch/qqmusic/cache/
 
 ## 六、已知限制
 
-1. **只支持 MP3 与 FLAC**。全部音质档都请求 MP3/FLAC 直链，不依赖 AAC 解码器（体积与稳定性考虑）。
+1. **支持 AAC 的 ADTS 裸流和 M4A 封装**。MP3 没有可用地址时，尝试请求 AAC。M4A 的索引如果位于文件尾部，起播可能需要等待下载完成。不支持加密媒体。
 2. **播放权限**取决于账号和曲目。缺少播放地址或状态码时，客户端无法确定具体原因。
 3. **歌词为接口返回的 LRC**，逐字歌词（QRC）未解析，所以只有整行高亮。
 4. **不支持后台待机继续播放**。程序在前台运行时才有声音；退出 hbmenu 回主界面会停。
@@ -155,11 +172,14 @@ SD:/switch/qqmusic/cache/
 ```
 src/
   main.cpp       入口：服务初始化、主循环
-  ui.cpp/.hpp    immediate-mode UI、8 个页面、后台任务调度
+  ui.cpp/.hpp    界面、手柄操作、后台任务调度
   api.cpp/.hpp   QQ 音乐接口（搜索/歌单/推荐/歌词/直链/扫码）
   http.cpp/.hpp  libcurl 封装、cookie 罐、下载
   player.cpp/.hpp 播放线程：下载 → 解码 → 重采样 → audout
   decoder.cpp/.hpp  dr_mp3 / dr_flac 封装、格式嗅探、线性重采样
+  aac.cpp        FFmpeg AAC 解码与 M4A 解封装
+  effects.hpp    增益与均衡器
+  listening.hpp  播放记录、偏好与定时器
   audio_out.cpp/.hpp libnx audout 输出，48kHz/2ch/s16
   image.cpp/.hpp  stb_image 解码二维码 PNG
   util.cpp/.hpp   JSON 取值器、日志、URL 编码、时间格式
@@ -183,3 +203,20 @@ romfs/
 - SDL2 / SDL2_ttf — zlib
 - libcurl — curl license
 - mbedTLS — Apache-2.0
+
+- [FFmpeg 7.1](https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz) — 本次 devkitPro 静态库启用了 `--enable-gpl`，组合构建产物适用 [GPL v2 或更新版本](third_party/COPYING.GPLv2)。项目自有源文件保留原许可。公开分发前请按实际依赖提供完整对应源码及许可。
+- [dav1d](https://code.videolan.org/videolan/dav1d) — BSD 2-Clause
+
+## 十、离线测试
+
+在 Linux 主机上安装 C++17 编译器、libcurl、FFmpeg 7 的开发包及命令行工具、Python 3 和 OpenSSL。在项目根目录运行以下命令。测试只使用本地模拟 HTTPS 服务和合成音。ARM64 测试另需 Unicorn、pyelftools 和同次构建的 ELF、NRO。
+
+```sh
+python3 tests/login.py
+tmp=$(mktemp -d)
+g++ -std=c++17 -Isrc tests/queue.cpp -o "$tmp/queue"
+g++ -std=c++17 -Itests/mock -Isrc tests/audio.cpp src/audio_out.cpp src/util.cpp -o "$tmp/audio"
+g++ -std=c++17 -Isrc tests/listening.cpp src/cache.cpp src/util.cpp -o "$tmp/listening"
+(cd "$tmp" && ./queue && ./audio && ./listening)
+python3 tests/nro_smoke.py
+```

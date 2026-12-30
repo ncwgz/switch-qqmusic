@@ -14,6 +14,8 @@
 namespace qqm {
 
 std::string cacheAudioPath(const std::string &mid, const std::string &ext) {
+    if (mid.empty() || mid.find_first_of("/\\:") != std::string::npos ||
+        ext.find_first_of("/\\:") != std::string::npos) return {};
     return std::string(kCacheAudioDir) + "/" + mid + "." + ext;
 }
 
@@ -35,7 +37,7 @@ int64_t diskFreeBytes(const char *path) {
 
 bool cacheFindAudio(const std::string &mid, std::string &path, std::string &ext) {
     if (mid.empty()) return false;
-    const char *exts[] = {"flac", "mp3"};
+    const char *exts[] = {"flac", "mp3", "aac", "m4a"};
     for (const char *e : exts) {
         std::string p = cacheAudioPath(mid, e);
         if (fileBytes(p.c_str()) > 0) {
@@ -67,11 +69,17 @@ void CacheIndex::load() {
         e.album = f2[3];
         e.album_mid = f2[4];
         e.ext = f2[5];
+        if (e.ext != "mp3" && e.ext != "flac" && e.ext != "m4a" && e.ext != "aac") continue;
+        if (f2.size()>=11) {
+            e.song_id = atoll(f2[9].c_str());
+            e.song_type = (uint8_t)atoi(f2[10].c_str());
+        }
         e.bytes = atoll(f2[6].c_str());
         e.quality = atoi(f2[7].c_str());
         e.ts = atoll(f2[8].c_str());
         // 文件被手工删了就别留在列表里
-        if (fileBytes(cacheAudioPath(e.mid, e.ext).c_str()) <= 0) continue;
+        e.bytes = fileBytes(cacheAudioPath(e.mid,e.ext).c_str());
+        if (e.bytes <= 0) continue;
         entries_.push_back(e);
     }
     fclose(f);
@@ -84,11 +92,11 @@ void CacheIndex::save() const {
         logf("[cache] index save failed");
         return;
     }
-    fputs("#mid\tname\tsinger\talbum\talbum_mid\text\tbytes\tquality\tts\n", f);
+    fputs("#mid\tname\tsinger\talbum\talbum_mid\text\tbytes\tquality\tts\tsongId\tsongType\n", f);
     for (const CacheEntry &e : entries_) {
-        fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\t%lld\t%d\t%lld\n", e.mid.c_str(), e.name.c_str(),
+        fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\t%lld\t%d\t%lld\t%lld\t%u\n", e.mid.c_str(), e.name.c_str(),
                 e.singer.c_str(), e.album.c_str(), e.album_mid.c_str(), e.ext.c_str(),
-                (long long)e.bytes, e.quality, (long long)e.ts);
+                (long long)e.bytes, e.quality, (long long)e.ts, (long long)e.song_id, (unsigned)e.song_type);
     }
     fclose(f);
 }
@@ -104,24 +112,36 @@ void CacheIndex::add(const CacheEntry &e) {
 }
 
 bool CacheIndex::remove(const std::string &mid) {
-    bool removed_file = false;
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-        if (it->mid == mid) {
-            std::string p = cacheAudioPath(it->mid, it->ext);
-            if (remove(p.c_str()) == 0) removed_file = true;
-            entries_.erase(it);
-            return removed_file;
-        }
+        if (it->mid != mid) continue;
+        auto path = cacheAudioPath(it->mid, it->ext);
+        if (std::remove(path.c_str()) && fileBytes(path.c_str())) return false;
+        entries_.erase(it);
+        return true;
     }
-    // 索引里没有也试着删文件（索引可能刚丢）
     std::string path, ext;
-    if (cacheFindAudio(mid, path, ext)) return remove(path.c_str()) == 0;
-    return false;
+    return cacheFindAudio(mid, path, ext) && std::remove(path.c_str()) == 0;
+}
+
+void CacheIndex::trimTo(int64_t limit, const std::string &playing, const std::string &next) {
+    if (limit <= 0) return;
+    auto total = totalBytes();
+    while (total > limit) {
+        const CacheEntry *oldest = nullptr;
+        for (auto &e : entries_) {
+            if (e.mid == playing || e.mid == next || e.ext == "part") continue;
+            if (!oldest || e.ts < oldest->ts) oldest = &e;
+        }
+        if (!oldest) break;
+        auto mid = oldest->mid;
+        auto bytes = oldest->bytes;
+        if (!remove(mid)) break;
+        total -= bytes;
+    }
 }
 
 void CacheIndex::clearAudio() {
-    for (const CacheEntry &e : entries_) remove(cacheAudioPath(e.mid, e.ext).c_str());
-    entries_.clear();
+    while (!entries_.empty() && remove(entries_.back().mid)) {}
 }
 
 void CacheIndex::rescan() {
@@ -135,7 +155,7 @@ void CacheIndex::rescan() {
         if (dot == std::string::npos) continue;
         std::string mid = n.substr(0, dot);
         std::string ext = n.substr(dot + 1);
-        if (ext != "mp3" && ext != "flac") continue;
+        if (ext != "mp3" && ext != "flac" && ext != "aac" && ext != "m4a") continue;
         if (has(mid)) continue;
         CacheEntry e;
         e.mid = mid;

@@ -14,7 +14,7 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE, UC_HOOK_MEM_IN
 from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_PC, UC_ARM64_REG_LR, UC_ARM64_REG_SP
 
 BASE = 0x10000000
-END = 0x11000000
+END = 0x15000000
 BRIDGE = END + 4
 HEAP = 0x20000000
 STACK = 0x31000000
@@ -50,7 +50,7 @@ class SwitchTest:
             for sym in elf.get_section_by_name(".symtab").iter_symbols():
                 if sym["st_info"]["type"] == "STT_FUNC" and sym["st_value"]:
                     self.symbols[sym.name] = BASE + sym["st_value"]
-        u.mem_map(BASE, 0x1000000)
+        u.mem_map(BASE, END-BASE)
         u.mem_write(BASE, bytes(image))
         u.mem_map(END, 4096)
         u.mem_write(END, bytes.fromhex("c0035fd6") * 2)
@@ -66,7 +66,7 @@ class SwitchTest:
         self.string("1234567", self.api + 176)
         self.qword(self.api + 208, 123456)
         self.string("test-session", self.api + 216)
-        self.player = self.alloc(768)
+        self.player = self.alloc(4096)
         self.call("_ZN3qqm6PlayerC1", self.player)
         assert self.call("_ZN3qqm6Player4init", self.player, 0) == 1
 
@@ -244,6 +244,7 @@ class SwitchTest:
         self.hook("rename", lambda: -1)
         for name in ("free", "mkdir", "fopen", "unlink", "threadClose", "threadWaitForExit",
                      "mutexLock", "mutexUnlock", "audoutInitialize", "audoutStartAudioOut",
+                     "audoutStopAudioOut", "audoutExit",
                      "_ZN3qqm8verbosef", "_ZN3qqm14verboseEnabled"):
             self.hook(name, lambda: 0)
 
@@ -271,7 +272,7 @@ class SwitchTest:
 
     def check_ui(self):
         # Offsets from ui.cpp DWARF, libnx PadState and SwkbdArgCommon.
-        ui = self.alloc(4096)
+        ui = self.alloc(8192)
         self.hook("svcGetSystemTick", lambda: 123456789)
         self.hook("_ZN3qqm10nowSeconds", lambda: 0)
         self.call("_ZN3qqm2UiC1", ui)
@@ -389,7 +390,7 @@ class SwitchTest:
                 {"mid": f"song{i}", "name": f"Track {i}"} for i in ids]}}}
 
         def shown():
-            return [self.read_string(p) for p in range(self.qword(ui+2968), self.qword(ui+2976), 216)]
+            return [self.read_string(p) for p in range(self.qword(ui+3176), self.qword(ui+3184), 216)]
 
         playback = self.response
         press(1 << 12)  # back to navigation
@@ -434,17 +435,17 @@ class SwitchTest:
         radio(14)
         self.call(update, ui)
         self.call(poll, ui)
-        assert shown() == ["song14"] and "没有新的推荐" in self.read_string(ui+3000)
+        assert shown() == ["song14"] and "没有新的推荐" in self.read_string(ui+3208)
         self.call(update, ui)
         assert self.cpu.mem_read(ui+672, 1) == b"\0"  # no retry loop
         self.response = {"req_1": {"code": 40000}}
         press(8)
         self.call(poll, ui)
-        assert shown() == ["song14"] and "40000" in self.read_string(ui+3000)
+        assert shown() == ["song14"] and "40000" in self.read_string(ui+3208)
         radio(15)
         press(8)
         self.call(poll, ui)
-        assert shown() == ["song15"] and not self.read_string(ui+3000)
+        assert shown() == ["song15"] and not self.read_string(ui+3208)
         print("PASS: For You guest gating, personalized radio, batch rollover, deduplication, refresh, failure and retry")
         press(1)  # select 15, then skip before its URL worker result is consumed
         self.response = playback
@@ -461,6 +462,47 @@ class SwitchTest:
         self.response = playback
         play(16)
         print("PASS: skipping at the end of a batch discards the stale playback URL")
+
+        # Drive v0.6 controls and observe system calls without requiring Horizon.
+        minus, down, left = 1 << 11, 1 << 15, 1 << 12
+        press(minus)
+        for _ in range(4):
+            press(down)
+        press(1)  # insert a duplicate at the tail
+        assert self.qword(ui+280)-self.qword(ui+272)==2*216
+        press(minus)
+        press(1)
+        press(down)
+        press(left)
+        assert self.qword(ui+344)==1  # current follows its slot, even for duplicate MIDs
+        press(4)
+        assert self.qword(ui+344)==0 and self.qword(ui+280)-self.qword(ui+272)==216
+        press(2)
+        for _ in range(5):
+            press(down)
+        press(left)  # off -> stop after this track
+        press(minus)
+        calls = []
+        focus = [1]
+        self.hook("appletGetFocusState", lambda: focus[0])
+        self.hook("appletSetMediaPlaybackState", lambda: calls.append(self.x(0)) or 0)
+        tick = "_ZN3qqm2Ui13tickListening"
+        def simulate(state, foreground):
+            self.cpu.mem_write(ui+1032+720, struct.pack("<I", state))
+            focus[0] = foreground
+            self.call(tick,ui)
+        simulate(2,1)
+        simulate(2,1)
+        simulate(3,1)
+        simulate(2,1)
+        simulate(2,3)
+        simulate(2,1)
+        simulate(4,1)
+        assert calls == [1,0,1,0,1,0], calls
+        self.call(update,ui)
+        assert self.cpu.mem_read(ui+364,2) == bytes(2)
+        assert self.qword(ui+1032+720) & 0xffffffff == 0
+        print("PASS: queue insert/move/remove, media-state calls on play/pause/focus, sleep stops radio")
 
     def run(self):
         count = self.playlists([{"tid": i+100, "title": "Test"} for i in range(9)])

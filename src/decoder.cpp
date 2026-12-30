@@ -39,6 +39,7 @@ std::string Decoder::sniff(const std::vector<unsigned char> &data) {
     // 顺序很重要：m4a 的 box 校验先做，否则 ftyp 头里的某些字节可能被误判成 MP3 帧头
     if (n > 12 && memcmp(p + 4, "ftyp", 4) == 0) return "m4a";
     if (n > 4 && memcmp(p, "fLaC", 4) == 0) return "flac";
+    if (n >= 7 && p[0] == 0xff && (p[1] & 0xf6) == 0xf0) return "aac";
     if (n > 2 && p[0] == 0xFF && (p[1] & 0xE0) == 0xE0) return "mp3";
     return "";
 }
@@ -175,6 +176,7 @@ public:
             error_ = "FLAC 解码器初始化失败";
             return false;
         }
+        bits_ = flac_->bitsPerSample;
         src_rate_ = (int)flac_->sampleRate;
         src_channels_ = (int)flac_->channels;
         drflac_uint64 frames = flac_->totalPCMFrameCount;
@@ -234,6 +236,7 @@ public:
             stream_ = nullptr;
             return false;
         }
+        bits_ = flac_->bitsPerSample;
         src_rate_ = (int)flac_->sampleRate;
         src_channels_ = (int)flac_->channels;
         drflac_uint64 frames = flac_->totalPCMFrameCount;
@@ -279,6 +282,7 @@ Decoder *createMp3Decoder() { return new Mp3Decoder(); }
 Decoder *createFlacDecoder() { return new FlacDecoder(); }
 
 Decoder *createStreamDecoder(const std::string &kind, StreamSource *src) {
+    if (kind == "aac" || kind == "m4a") return createAacDecoder();
     if (kind == "flac") return new FlacDecoder();
     if (kind == "mp3") return new Mp3Decoder();
     (void)src;

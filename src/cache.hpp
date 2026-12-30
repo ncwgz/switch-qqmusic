@@ -19,10 +19,12 @@ struct CacheEntry {
     std::string singer;
     std::string album;
     std::string album_mid;
-    std::string ext;      // mp3 / flac
+    std::string ext;      // mp3 / flac / aac / m4a
     int64_t bytes = 0;
-    int quality = 0;      // 0=128K 1=320K 2=无损
+    int quality = 0;      // 0=无损 1=320K 2=标准
     int64_t ts = 0;
+    int64_t song_id = 0;
+    uint8_t song_type = 0;
 };
 
 std::string cacheAudioPath(const std::string &mid, const std::string &ext);
@@ -41,6 +43,7 @@ public:
 
     void add(const CacheEntry &e);           // 同 mid 覆盖
     bool remove(const std::string &mid);      // 删文件 + 索引项
+    void trimTo(int64_t limit, const std::string &playing, const std::string &next);
     void clearAudio();                        // 删所有音频（封面保留）
     void rescan();                            // 索引丢了的兜底：扫目录重建（文件名无元数据）
 

@@ -8,13 +8,13 @@ namespace qqm {
 
 class StreamSource;
 
-// 统一解码器接口：输入整块音频字节（MP3 或 FLAC），输出 48 kHz 立体声 s16。
+// 统一解码器接口：输入整块音频字节（MP3、FLAC、AAC），输出原采样率 立体声 s16。
 // 支持 seek。所有实现都从内存解码，因为 QQ 音乐直链不支持 Range 且要边下边播。
 class Decoder {
 public:
     virtual ~Decoder() = default;
 
-    // 探测容器/编码：返回 "mp3" / "flac" / ""（未知）
+    // 探测容器/编码：返回 mp3 / flac / aac / m4a 或空字符串
     static std::string sniff(const std::vector<unsigned char> &data);
 
     // 打开：成功返回 true，填充 duration_ms
@@ -32,6 +32,9 @@ public:
     virtual int64_t durationMs() const { return duration_ms_; }
     virtual int sourceRate() const { return src_rate_; }
     virtual int sourceChannels() const { return src_channels_; }
+    const std::vector<unsigned char> &bytes() const { return data_; }
+    int bits() const { return bits_; }
+    int bitrate() const { return bitrate_; }
     virtual bool ok() const { return opened_; }
     virtual std::string error() const { return error_; }
 
@@ -40,10 +43,12 @@ protected:
     int64_t duration_ms_ = 0;
     int src_rate_ = 44100;
     int src_channels_ = 2;
+    int bits_ = 0, bitrate_ = 0;
     bool opened_ = false;
     std::string error_;
 };
 
+Decoder *createAacDecoder();
 Decoder *createMp3Decoder();
 Decoder *createFlacDecoder();
 // 按 sniff 结果建流式解码器（随后调用者要 openStream）

@@ -1,6 +1,7 @@
 #include "player.hpp"
 
 #include "cache.hpp"
+#include "effects.hpp"
 #include "stream.hpp"
 
 #include <algorithm>
@@ -42,6 +43,8 @@ Player::Player() = default;
 
 Player::~Player() {
     stopThread();
+    cancelPrepared();
+    joinLoader();
     audio_.shutdown();
 }
 
@@ -54,6 +57,8 @@ bool Player::init(HttpClient *http) {
 
 void Player::shutdown() {
     stopThread();
+    cancelPrepared();
+    joinLoader();
     audio_.shutdown();
 }
 
@@ -83,6 +88,7 @@ bool Player::takeCacheEvent(std::string &path, std::string &ext) {
 }
 
 void Player::playUrl(const SongUrl &source, const Song &song) {
+    cancelPrepared();
     const auto &url = source.url;
     if (url.empty()) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -108,12 +114,17 @@ void Player::fail(const std::string &msg) {
     logf("[player] 失败：%s", msg.c_str());
 }
 
-void Player::playFile(const std::string &path, const Song &song) { startThread(path, true, song); }
+void Player::playFile(const std::string &path, const Song &song) {
+    cancelPrepared();
+    startThread(path, true, song);
+}
 
 void Player::stop() {
+    cancelPrepared();
     stopThread();
     audio_.shutdown();
     audio_.init();
+    finished_ = false;
     state_ = PlayState::Idle;
     pos_ms_ = 0;
     dur_ms_ = 0;
@@ -136,6 +147,7 @@ void Player::startThread(const std::string &url, bool is_file, const Song &song,
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        info_ = {};
         song_ = song;
         error_.clear();
         current_url_ = url;
@@ -146,7 +158,8 @@ void Player::startThread(const std::string &url, bool is_file, const Song &song,
     src_rate_ = 44100;
     paused_ = false;
     finished_ = false;
-    seek_request_ = -1;
+    seek_request_ = resume_ > 0 ? resume_ : -1;
+    resume_ = 0;
     state_ = PlayState::Loading;
 
     auto *job = new ThreadJob{this, url, is_file, song, alternate};
@@ -157,6 +170,7 @@ void Player::startThread(const std::string &url, bool is_file, const Song &song,
                               512 * 1024, 0x2C, -2);
     if (R_SUCCEEDED(trc)) trc = threadStart(&thread_);
     if (R_FAILED(trc)) {
+        active_.reset();
         logf("[player] thread create/start failed 0x%08x", (unsigned)trc);
         delete job;
         std::lock_guard<std::mutex> lock(mutex_);
@@ -195,20 +209,19 @@ void Player::adjustVolume(float delta) {
     audio_.setVolume(audio_.volume() + delta);
 }
 
-void Player::tick() {
-    PlayState s = state_.load();
-    if (s == PlayState::Playing && dur_ms_.load() > 0 && pos_ms_.load() >= dur_ms_.load() - 200) {
-        // 让线程自己走完最后一点缓冲
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 播放线程主体
 // ---------------------------------------------------------------------------
 
 void Player::threadEntry(void *arg) {
     auto *job = static_cast<ThreadJob *>(arg);
-    job->self->threadMain(job->url, job->is_file, job->song, job->alternate);
+    auto &p = *job->self;
+    if (p.active_) {
+        auto *dec = p.active_->dec.get();
+        p.decodeAndPlay(dec, job->song, p.active_->kind, nullptr);
+        if (!p.active_->cached) p.storeFile(dec->bytes(), job->song, p.active_->kind);
+        p.active_.reset();
+    } else p.threadMain(job->url, job->is_file, job->song, job->alternate);
     // Publish completion after the stream cache has been finalized.
     if (job->self->state() == PlayState::Finished) job->self->finished_ = true;
     delete job;
@@ -231,7 +244,7 @@ void Player::threadMain(std::string url, bool is_file, Song song, const std::str
 
     // ---- 1) 优先边下边播 ----
     std::string part;
-    if (!song.mid.empty()) part = std::string(kCacheAudioDir) + "/" + song.mid + ".part";
+    if (!song.mid.empty()) part = cacheAudioPath(song.mid,"part");
 
     bool fell_back = false;
     {
@@ -239,9 +252,15 @@ void Player::threadMain(std::string url, bool is_file, Song song, const std::str
         if (src.start(&audio_http_, url, "https://y.qq.com/", part, &cancel_)) {
             bool ready = src.waitForBytes(16 * 1024, 10000);
             if (ready) {
-                unsigned char headbuf[512];
-                size_t hn = src.peek(headbuf, sizeof(headbuf));
-                std::string kind = Decoder::sniff(std::vector<unsigned char>(headbuf, headbuf + hn));
+                std::vector<unsigned char> head(128*1024);
+                head.resize(src.peek(head.data(),head.size()));
+                std::string kind = Decoder::sniff(head);
+                if (kind.empty() && head.size() >= 10 && !memcmp(head.data(),"ID3",3)) {
+                    src.waitForBytes(128*1024,6000);
+                    head.resize(128*1024);
+                    head.resize(src.peek(head.data(),head.size()));
+                    kind = Decoder::sniff(head);
+                }
                 logf("[player] 流式探测 %s（已收 %zu / %zu 字节）", kind.c_str(), src.received(),
                      src.totalSize());
 
@@ -249,38 +268,30 @@ void Player::threadMain(std::string url, bool is_file, Song song, const std::str
                     src.waitForBytes(384 * 1024, 6000);   // 先攒到 STREAMINFO 之后若干帧
                 } else if (kind == "mp3") {
                     src.waitForBytes(160 * 1024, 6000);
-                } else if (kind == "m4a") {
-                    src.cancel();
-                    if (!part.empty()) unlink(part.c_str());
-                    fail("只拿到 m4a（AAC），请在设置里改用 MP3 音质");
-                    return;
                 }
 
-                if (kind == "flac" || kind == "mp3") {
+                if (!kind.empty()) {
                     Decoder *dec = createStreamDecoder(kind, &src);
                     if (dec && dec->openStream(&src)) {
                         current_cached_ = false;
                         logf("[player] 流式起播 %s", kind.c_str());
-                        decodeAndPlay(dec, song, true, &src);
+                        decodeAndPlay(dec, song, kind, &src);
                         dec->close();
                         delete dec;
 
                         // 下载完成 → 落盘成正式缓存
                         if (src.completed() && !part.empty() && !song.mid.empty()) {
-                            unsigned char hb[512];
-                            size_t h2 = src.peek(hb, sizeof(hb));
-                            std::string k2 =
-                                Decoder::sniff(std::vector<unsigned char>(hb, hb + h2));
-                            std::string ext = k2 == "flac" ? "flac" : "mp3";
+                            std::string ext = kind;
                             std::string path = cacheAudioPath(song.mid, ext);
-                            if (!fileExists(path) && rename(part.c_str(), path.c_str()) == 0) {
+                            if (!fileExists(path) && fileBytes(part.c_str()) == (int64_t)src.received() &&
+                                rename(part.c_str(), path.c_str()) == 0) {
                                 logf("[player] 边下边播已存档 %s (%zu 字节)", path.c_str(),
                                      src.received());
                                 std::lock_guard<std::mutex> lock(mutex_);
                                 cached_path_ = path;
                                 cached_ext_ = ext;
                                 cache_event_ = true;
-                            } else if (!fileExists(path)) {
+                            } else {
                                 unlink(part.c_str());
                             }
                         } else if (!part.empty() && !src.completed()) {
@@ -323,24 +334,6 @@ void Player::threadMain(std::string url, bool is_file, Song song, const std::str
     }
     logf("[player] 下载完成 %zu 字节", bytes.size());
 
-    if (!song.mid.empty() && !bytes.empty()) {
-        std::string ext = Decoder::sniff(bytes) == "flac" ? "flac" : "mp3";
-        std::string path = cacheAudioPath(song.mid, ext);
-        if (!fileExists(path)) {
-            FILE *f = fopen(path.c_str(), "wb");
-            if (f) {
-                fwrite(bytes.data(), 1, bytes.size(), f);
-                fclose(f);
-                logf("[player] cached -> %s (%zu bytes)", path.c_str(), bytes.size());
-                std::lock_guard<std::mutex> lock(mutex_);
-                cached_path_ = path;
-                cached_ext_ = ext;
-                cache_event_ = true;
-            }
-        }
-    }
-
-    if (cancel_.load()) return;
     runBytes(std::move(bytes), song);
 }
 
@@ -350,105 +343,229 @@ void Player::runBytes(std::vector<unsigned char> bytes, const Song &song) {
         return;
     }
     std::string kind = Decoder::sniff(bytes);
-    Decoder *dec = nullptr;
-    if (kind == "flac") {
-        dec = createFlacDecoder();
-    } else if (kind == "mp3") {
-        dec = createMp3Decoder();
-    } else {
-        fail(kind == "m4a" ? "只拿到 m4a（AAC），请在设置里改用 MP3 音质" : "无法识别的音频格式");
-        return;
-    }
+    Decoder *dec = createStreamDecoder(kind, nullptr);
+    if (!dec) { fail("无法识别的音频格式"); return; }
     if (!dec->open(std::move(bytes))) {
         std::string e = dec->error();
         delete dec;
         fail(e);
         return;
     }
-    decodeAndPlay(dec, song, false, nullptr);
+    if (!current_cached_) storeFile(dec->bytes(), song, kind);
+    decodeAndPlay(dec, song, kind, nullptr);
     dec->close();
     delete dec;
 }
 
-void Player::decodeAndPlay(Decoder *dec, const Song &song, bool is_stream, StreamSource *src) {
+void Player::storeFile(const std::vector<unsigned char> &bytes, const Song &song,
+                       const std::string &kind) {
+    if (song.mid.empty() || bytes.empty() || kind.empty()) return;
+    auto path = cacheAudioPath(song.mid,kind), tmp = path+".part";
+    if (path.empty() || fileExists(path)) return;
+    FILE *f = fopen(tmp.c_str(),"wb");
+    if (!f) return;
+    size_t n = fwrite(bytes.data(),1,bytes.size(),f);
+    if (fclose(f) || n != bytes.size() || rename(tmp.c_str(),path.c_str())) {
+        unlink(tmp.c_str());
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    cached_path_ = path;
+    cached_ext_ = kind;
+    cache_event_ = true;
+}
+
+AudioInfo Player::info() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return info_;
+}
+
+void Player::cancelPrepared() {
+    abort_load_ = true;
+    candidate_.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    ready_.reset();
+}
+
+void Player::joinLoader() {
+    if (!loading_) return;
+    threadWaitForExit(&loader_);
+    threadClose(&loader_);
+    loading_ = false;
+    pending_.reset();
+}
+
+void Player::prepare(const Song &song, bool offline) {
+    if (candidate_ == song.mid || song.mid.empty()) return;
+    if (loading_ && !loaded_) return;
+    joinLoader();
+    cancelPrepared();
+    candidate_ = song.mid;
+    loaded_ = abort_load_ = false;
+    pending_.reset(new Prepared);
+    pending_->song = song;
+    pending_->quality = quality();
+    pending_->offline = offline;
+    Result rc = threadCreate(&loader_, loaderEntry, this, nullptr, 512*1024, 0x30, -2);
+    if (R_FAILED(rc)) return;
+    if (R_FAILED(threadStart(&loader_))) { threadClose(&loader_); return; }
+    loading_ = true;
+}
+
+void Player::loaderEntry(void *arg) {
+    auto *self = static_cast<Player *>(arg);
+    self->loadNext();
+    self->loaded_ = true;
+}
+
+void Player::loadNext() {
+    auto &p = *pending_;
+    std::vector<unsigned char> bytes;
+    constexpr size_t limit = 12*1024*1024;
+    std::string path, ext;
+    p.cached = cacheFindAudio(p.song.mid,path,ext);
+    if (p.cached) {
+        if (fileBytes(path.c_str()) > (int64_t)limit || !readWholeFile(path,bytes)) return;
+    } else {
+        if (p.offline || abort_load_) return;
+        HttpClient auth, cdn;
+        QQMusicApi api(auth);
+        api.loadSession("sdmc:/switch/qqmusic/cookies.txt");
+        if (abort_load_) return;
+        auto url = api.songUrl(p.song,p.quality);
+        if (!url.ok() || abort_load_) return;
+        auto sink = [](const char *ptr, size_t len, void *arg) -> size_t {
+            auto &data = *static_cast<std::vector<unsigned char> *>(arg);
+            if (data.size()+len > limit) return 0;
+            data.insert(data.end(),ptr,ptr+len);
+            return len;
+        };
+        if (!cdn.downloadStream(url.url,sink,&bytes,&abort_load_,"https://y.qq.com/")) return;
+    }
+    if (abort_load_) return;
+    p.kind = Decoder::sniff(bytes);
+    p.gain = trackGain(bytes.data(),bytes.size());
+    p.dec.reset(createStreamDecoder(p.kind,nullptr));
+    if (!p.dec || !p.dec->open(std::move(bytes))) return;
+    p.resampler.configure(p.dec->sourceRate(),48000,2);
+    std::vector<int16_t> pcm(2048), out(2*8192);
+    // Decode enough for the overlap and at least one more output buffer.
+    while (!abort_load_ && p.head.size() < (48000*2+1024)*2) {
+        auto n = p.dec->read(pcm.data(),1024);
+        if (!n) break;
+        size_t produced = p.resampler.process(pcm.data(),n,out.data(),8192);
+        p.head.insert(p.head.end(),out.begin(),out.begin()+produced*2);
+    }
+    if (p.head.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!abort_load_) ready_ = std::move(pending_);
+}
+
+bool Player::playPrepared(const Song &song) {
+    if (candidate_ != song.mid || state() != PlayState::Finished) return false;
+    stopThread();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!ready_ || ready_->song.mid != song.mid) return false;
+        active_ = std::move(ready_);
+    }
+    candidate_.clear();
+    startThread("",active_->cached,song);
+    return true;
+}
+
+void Player::decodeAndPlay(Decoder *dec, const Song &song, const std::string &kind, StreamSource *src) {
     if (!audio_.ready()) { fail("音频设备未就绪"); return; }
     src_rate_ = dec->sourceRate();
-    if (dec->durationMs() > 0) {
-        dur_ms_ = dec->durationMs();
-    } else if (song.duration_ms > 0) {
-        dur_ms_ = song.duration_ms;
-    }
+    dur_ms_ = dec->durationMs() > 0 ? dec->durationMs() : song.duration_ms;
+    AudioInfo info{kind,dec->sourceRate(),dec->sourceChannels(),dec->bits(),dec->bitrate()/1000};
+    info.cached = current_cached_;
+    if (src) {
+        std::vector<unsigned char> tags(128*1024);
+        auto n = src->peek(tags.data(),tags.size());
+        info.gain = trackGain(tags.data(),n);
+    } else info.gain = trackGain(dec->bytes().data(),dec->bytes().size());
+    auto publish = [&] {
+        info.bytes = src ? (src->completed() ? src->received() : 0) : dec->bytes().size();
+        if (info.bytes && dur_ms_ > 0) info.kbps = int(info.bytes*8/dur_ms_);
+        std::lock_guard<std::mutex> lock(mutex_);
+        info_ = info;
+    };
+    publish();
 
     Resampler resampler;
-    resampler.configure(dec->sourceRate(), (int)AudioOut::kSampleRate, 2);
-
-    std::vector<int16_t> pcm(1024 * 2);
-    std::vector<int16_t> out(4096 * 2);
-
+    resampler.configure(dec->sourceRate(),48000,2);
+    if (active_) resampler = std::move(active_->resampler);
+    std::vector<int16_t> pcm(2048), out(8192*2);
+    Effects effects;
     bool started = false;
-    while (!cancel_.load()) {
-        if (paused_.load()) {
-            svcSleepThread(10000000ULL);
-            continue;
+    int64_t frames = active_ ? active_->used : 0;
+    while (!cancel_) {
+        if (paused_) { svcSleepThread(10000000ULL); continue; }
+        if (src && !info.bytes && src->completed()) publish();
+        int64_t seek = seek_request_.exchange(-1);
+        if (seek >= 0 && dec->seekMs(seek)) {
+            if (active_) active_->head.clear();
+            resampler.reset();
+            effects = {};
+            frames = seek*48;
+            pos_ms_ = seek;
         }
-        if (!started && state_.load() == PlayState::Loading) {
-            // 还在等第一批数据，UI 显示“加载中”
+        size_t produced = 0;
+        if (active_ && active_->used < active_->head.size()/2) {
+            produced = std::min<size_t>(1024,active_->head.size()/2-active_->used);
+            std::copy_n(active_->head.data()+active_->used*2,produced*2,out.data());
+            active_->used += produced;
+        } else {
+            size_t got = dec->read(pcm.data(),1024);
+            if (!got) {
+                if (src && !src->completed() && !cancel_) fail("缓冲中断，请检查网络");
+                break;
+            }
+            produced = resampler.process(pcm.data(),got,out.data(),8192);
         }
-
-        int64_t want_seek = seek_request_.exchange(-1);
-        if (want_seek >= 0) {
-            if (dec->seekMs(want_seek)) {
-                resampler.reset();
-                pos_ms_ = want_seek;
-                logf("[player] seek -> %lld ms", (long long)want_seek);
-            } else {
-                logf("[player] seek 失败 %lld ms（流还没到那段？）", (long long)want_seek);
+        float gain = normalize ? info.gain : 1.f;
+        if (crossfade && dur_ms_ > 0 && frames+(int64_t)produced > dur_ms_*48-96000) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (ready_ && ready_->head.size()/2 > 96000) {
+                auto &p = *ready_;
+                float nextGain = normalize ? p.gain : 1.f;
+                for (size_t i=0; i<produced && p.used<96000; ++i) {
+                    if (frames+(int64_t)i < dur_ms_*48-96000) continue;
+                    float t = p.used/96000.f;
+                    for (int c=0;c<2;++c) {
+                        auto &v = out[i*2+c];
+                        v = (int16_t)std::clamp(v*gain*(1-t)+p.head[p.used*2+c]*nextGain*t,-32768.f,32767.f);
+                    }
+                    ++p.used;
+                }
+                gain = 1;
             }
         }
-
-        size_t got = dec->read(pcm.data(), 1024);
-        if (got == 0) {
-            if (is_stream && src && !src->completed() && !cancel_.load()) {
-                std::string e = src->error();
-                fail(e.empty() ? "缓冲中断，网络可能断了" : ("缓冲中断：" + e));
-            }
-            break;
-        }
-
-        size_t produced = resampler.process(pcm.data(), got, out.data(), 4096);
-
-        size_t offset = 0;
-        while (offset < produced && !cancel_.load()) {
-            size_t chunk = std::min<size_t>(1024, produced - offset);
+        effects.apply(out.data(),produced,eq,gain*sleepGain.load());
+        for (size_t offset=0; offset<produced && !cancel_;) {
+            size_t chunk = std::min<size_t>(1024,produced-offset);
             if (!audio_.waitForBuffer(60)) continue;
-            if (!audio_.submit(out.data() + offset * 2, chunk)) {
-                fail("音频输出失败");
-                return;
-            }
+            if (!audio_.submit(out.data()+offset*2,chunk)) { fail("音频输出失败"); return; }
             offset += chunk;
-
-            int64_t advanced = (int64_t)((double)chunk * 1000.0 / (double)AudioOut::kSampleRate);
-            pos_ms_ = pos_ms_.load() + advanced;
-
+            frames += chunk;
+            pos_ms_ = frames/48;
             if (!started) {
                 started = true;
                 state_ = PlayState::Playing;
                 verbosef("player first_buffer_submitted=1");
-                logf("[player] 首帧出声");
             }
         }
     }
-
-    for (int i = 0; i < 100 && !cancel_.load(); ++i) {
-        if (audio_.queuedBuffers() <= 0) break;
-        audio_.waitForRelease(50);
+    bool chain;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        chain = ready_ && (seamless || crossfade);
     }
-
-    if (!cancel_.load() && state_.load() != PlayState::Error) {
-        if (!started) {
-            fail("没有可播放的音频");
-            return;
-        }
+    for (int i=0; !chain && i<100 && !cancel_ && audio_.queuedBuffers()>0; ++i)
+        audio_.waitForRelease(50);
+    if (!cancel_ && state_ != PlayState::Error) {
+        if (!started) { fail("没有可播放的音频"); return; }
         pos_ms_ = dur_ms_.load();
         state_ = PlayState::Finished;
         logf("[player] finished");

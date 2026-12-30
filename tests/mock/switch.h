@@ -1,5 +1,7 @@
 #pragma once
 #include <cassert>
+#include <thread>
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -15,6 +17,8 @@ struct AudioOutBuffer {
 };
 
 inline bool opened = false;
+inline size_t submittedFrames = 0;
+inline bool paceAudio = false;
 inline std::vector<AudioOutBuffer *> queued;
 inline Result audoutInitialize() { assert(!opened); opened = true; return 0; }
 inline void audoutExit() { assert(opened); opened = false; queued.clear(); }
@@ -27,11 +31,13 @@ inline Result audoutStopAudioOut() { assert(opened); return 0; }
 inline Result audoutAppendAudioOutBuffer(AudioOutBuffer *ab) {
     assert(opened && ab->buffer_size == 4096 && uintptr_t(ab->buffer) % 4096 == 0);
     for (const auto *other : queued) assert(ab != other && ab->buffer != other->buffer);
+    submittedFrames += ab->data_size/4;
     queued.push_back(ab);
     return 0;
 }
 inline Result audoutWaitPlayFinish(AudioOutBuffer **ab, u32 *count, u64 timeout) {
     if (!timeout || queued.empty()) return 1;
+    if (paceAudio) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     *ab = queued.front();
     *count = 1;
     queued.erase(queued.begin());

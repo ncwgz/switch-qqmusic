@@ -17,8 +17,9 @@ struct Song {
     std::string album;
     std::string album_mid;
     int64_t duration_ms = 0;   // interval * 1000
-    int64_t file_size = 0;     // 其它码率下的文件大小（字节），用于估算
+    int64_t id = 0; // 数字 songId 用于歌单写入
     bool has_lossless = false; // 有 sq/flac 档
+    uint8_t type = 0;
     int pay_play = 0;          // 0 表示免费可播，非 0 时多为 VIP
 
     std::string display() const { return name + " - " + singer; }
@@ -47,7 +48,7 @@ struct LyricDoc {
 };
 
 // 音质档：104/320/128/96/48(flac)
-enum class Quality { Lossless, High, Standard };
+enum class Quality { Lossless, High, Standard, Aac };
 
 struct SongUrl {
     std::string url;
@@ -84,6 +85,7 @@ public:
     // ---------- 数据 ----------
     bool search(const std::string &keyword, int page, int page_size, std::vector<Song> &out,
                 std::string &error);
+    bool setLiked(const Song &song, bool enabled, std::string &error);
     bool forYou(std::vector<Song> &out, std::string &error);
     bool recommendedPlaylists(std::vector<Playlist> &out, std::string &error);
     bool dailyRecommend(std::vector<Song> &out, std::string &error,

@@ -488,14 +488,14 @@ Song QQMusicApi::parseSong(const std::string &frag) {
     s.album_mid = j.str("album/mid", j.str("albummid"));
     s.duration_ms = numOrZero(j, "interval") * 1000;
     if (s.duration_ms == 0) s.duration_ms = numOrZero(j, "duration") * 1000;
-    s.file_size = numOrZero(j, "file/size_128mp3");
+    s.id = j.num("id", j.num("songid", j.num("songId")));
+    s.type = (uint8_t)j.num("type", j.num("songType"));
 
     s.has_lossless = j.num("file/size_flac") > 0 || j.num("file/size_hires") > 0;
     std::vector<std::string> files;
     if (j.array("file", files) && !files.empty()) {
         JsonView f(files[0]);
         s.has_lossless = f.num("size_flac", 0) > 0 || f.num("size_hires", 0) > 0;
-        if (s.file_size == 0) s.file_size = f.num("size_128mp3", 0);
     }
     // pay: pay_play=1 通常表示需要付费
     s.pay_play = (int)j.num("pay/pay_play", 0);
@@ -645,6 +645,28 @@ bool QQMusicApi::myPlaylists(std::vector<Playlist> &out, std::string &error) {
     }
     verbosef("playlists visible=%zu including_favorites=1", out.size());
     logf("[api] myPlaylists -> %zu", out.size());
+    return true;
+}
+
+bool QQMusicApi::setLiked(const Song &song, bool enabled, std::string &error) {
+    error.clear();
+    if (!loggedIn()) { error = "请先登录"; return false; }
+    if (song.id <= 0) { error = "缺少歌曲编号，请从搜索结果重试"; return false; }
+    int t = song.type;
+    int type = t <= 1 ? 0 : (t == 5 || (t >= 111 && t <= 113)) ? t : 1;
+    std::string body = "{\"comm\":" + commObject(true) +
+        ",\"req_1\":{\"module\":\"music.musicasset.PlaylistDetailWrite\",\"method\":" +
+        jstr(enabled ? "AddSonglist" : "DelSonglist") +
+        ",\"param\":{\"dirId\":201,\"tid\":0,\"bFmtUtf8\":true,\"v_songInfo\":[{\"songId\":" +
+        jint(song.id) + ",\"songType\":" + jint(type) + "}]}}}";
+    auto reply = http_.postJson(requestUrl(), body, kReferer);
+    traceReply("like", reply, "req_1", loggedIn());
+    JsonView j(reply.body);
+    if (!reply.success() || statusField(j,"code") != "0" ||
+        statusField(j,"req_1/code") != "0" || statusField(j,"req_1/data/retCode") != "0") {
+        error = "收藏同步失败，请重试";
+        return false;
+    }
     return true;
 }
 
@@ -902,6 +924,7 @@ bool QQMusicApi::dailyRecommend(std::vector<Song> &out, std::string &error,
 
 static const char *qualityName(Quality q) {
     switch (q) {
+        case Quality::Aac: return "aac";
         case Quality::Lossless: return "flac";
         case Quality::High: return "320mp3";
         default: return "128mp3";
@@ -934,12 +957,14 @@ SongUrl QQMusicApi::songUrl(const Song &song, Quality quality) {
             ladder = {Quality::Standard};
     }
 
+    ladder.push_back(Quality::Aac);
     for (Quality q : ladder) {
         std::string filename;
         switch (q) {
             case Quality::Lossless: filename = "F000" + md + ".flac"; break;
+            case Quality::Aac: filename = "C400" + md + ".m4a"; break;
             case Quality::High: filename = "M800" + md + ".mp3"; break;
-            default: filename = "M500" + md + ".mp3"; break;   // 128K 也走 MP3，避开 AAC 解码
+            default: filename = "M500" + md + ".mp3"; break;
         }
 
         std::string body =
@@ -1014,11 +1039,11 @@ SongUrl QQMusicApi::songUrl(const Song &song, Quality quality) {
                 }
                 verbosef("vkey alternate=%d", (int)!result.alternate.empty());
             }
-            result.bitrate = q == Quality::Lossless ? 999000
+            result.bitrate = q == Quality::Lossless ? 0 : q == Quality::Aac ? 96000
                              : q == Quality::High ? 320000
                                                   : 128000;
             result.format = qualityName(q);
-            result.size = song.file_size;
+            result.error.clear();
             return result;
         }
 

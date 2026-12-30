@@ -99,9 +99,7 @@ size_t StreamSource::onData(const char *data, size_t bytes) {
         while (off < bytes) {
             if (chunks_.empty() || chunks_.back().size() == kChunk) {
                 if (chunks_.size() >= kChunkMax) {
-                    // 超出上限：丢弃新数据（不再增长内存），但仍继续写盘
-                    off = bytes;
-                    break;
+                    return 0; // Do not publish truncated data as a complete cache entry.
                 }
                 chunks_.emplace_back();
                 chunks_.back().reserve(kChunk);
