@@ -103,6 +103,23 @@ bool Ui::init() {
     }
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
 
+    // Use the small, pre-scaled artwork so the controls stay crisp at 40 px.
+    size_t bytes = 0;
+    auto *png = static_cast<unsigned char *>(SDL_LoadFile("romfs:/brand.png", &bytes));
+    if (png) {
+        std::vector<uint8_t> rgba;
+        int dim = 0;
+        if (decodePngToRgba({png, png + bytes}, rgba, dim) &&
+            dim == 40 && rgba.size() == 40*40*4) {
+            brand_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, dim, dim);
+            if (brand_ && SDL_UpdateTexture(brand_, nullptr, rgba.data(), dim*4) != 0) {
+                SDL_DestroyTexture(brand_);
+                brand_ = nullptr;
+            }
+        }
+        SDL_free(png);
+    }
+
     // 系统共享字体，省掉 romfs 里 8MB 字体
     if (R_SUCCEEDED(plGetSharedFontByType(&pl_font_, PlSharedFontType_ChineseSimplified))) {
         auto open = [&](int pt) -> TTF_Font * {
@@ -178,6 +195,8 @@ void Ui::shutdown() {
     if (font_xl_) TTF_CloseFont(font_xl_);
     font_xs_ = font_s_ = font_m_ = font_l_ = font_xl_ = nullptr;
     TTF_Quit();
+    if (brand_) SDL_DestroyTexture(brand_);
+    brand_ = nullptr;
     if (renderer_) SDL_DestroyRenderer(renderer_);
     if (window_) SDL_DestroyWindow(window_);
     renderer_ = nullptr;
@@ -1288,15 +1307,12 @@ void Ui::frame() {
 void Ui::drawNav() {
     fillRect(0, 0, kNavW, kScreenH, kNav);
 
-    // 图标：绿底圆角 + 音符
-    fillRoundRect(20, 24, 40, 40, 12, kAccent);
-    fillCircle(36, 46, 9, Color{255, 255, 255});
-    fillCircle(36, 46, 5, kAccent);
-    fillRect(44, 30, 4, 18, Color{255, 255, 255});
-    fillRect(44, 30, 12, 4, Color{255, 255, 255});
-    fillRect(52, 30, 4, 10, Color{255, 255, 255});
-
-    text(70, 32, "QQ音乐", kText, font_m_);
+    if (brand_) {
+        SDL_Rect dst{20, 24, 40, 40};
+        SDL_RenderCopy(renderer_, brand_, nullptr, &dst);
+        maskCorner(dst.x, dst.y, dst.w, 10, kNav);
+    }
+    text(brand_ ? 70 : 20, 32, "QQ音乐", kText, font_m_);
 
     int y = 104;
     const int offset = api_.loggedIn() ? 1 : 0;

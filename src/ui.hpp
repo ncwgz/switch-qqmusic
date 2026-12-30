@@ -257,6 +257,7 @@ private:
     void toggleLike();
     const Song *selected() const;
     std::string sleepText() const;
+    SDL_Texture *brand_ = nullptr;
     void drawPanel();
     bool panelInput(u64 down, bool up, bool dn, bool left, bool right);
 };

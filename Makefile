@@ -107,7 +107,7 @@ else
 
 DEPENDS := $(OFILES:.o=.d)
 
-$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
+$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp $(APP_ICON) $(TOPDIR)/romfs/brand.png
 $(OUTPUT).elf: $(OFILES)
 $(OFILES): $(HFILES_BIN)
 
