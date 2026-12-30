@@ -736,6 +736,59 @@ bool QQMusicApi::playlistSongs(const Playlist &pl, std::vector<Song> &out, std::
     return true;
 }
 
+// QQ Music's personalized radio, separate from the home playlist feed.
+bool QQMusicApi::forYou(std::vector<Song> &out, std::string &error) {
+    out.clear();
+    error.clear();
+    if (!loggedIn()) {
+        error = "请先登录 QQ 音乐";
+        return false;
+    }
+    const std::string body = "{\"comm\":" + commObject(true) +
+        ",\"req_1\":{\"module\":\"music.radioProxy.MbTrackRadioSvr\","
+        "\"method\":\"get_radio_track\",\"param\":{\"id\":99,\"num\":5,"
+        "\"from\":0,\"scene\":0,\"song_ids\":[]}}}";
+    auto r = http_.postJson(requestUrl(), body, kReferer);
+    traceReply("for_you", r, "req_1", true);
+    if (!r.success()) {
+        error = "猜你喜欢网络错误（" + std::to_string(r.status) + "）";
+        return false;
+    }
+    JsonView root(r.body);
+    for (const char *field : {"code", "req_1/code", "req_1/data/code", "req_1/data/retcode"}) {
+        auto code = statusField(root, field);
+        if (code == "0" || code == "missing") continue;
+        error = "猜你喜欢请求失败，code=" + code;
+        verbosef("for_you status_field=%s code=%s", field, code.c_str());
+        return false;
+    }
+
+    std::vector<std::string> tracks;
+    if (!root.array("req_1/data/tracks", tracks)) {
+        verbosef("for_you tracks=missing");
+        error = "猜你喜欢未返回歌曲列表";
+        return false;
+    }
+    for (const auto &item : tracks) {
+        Song s = parseSong(item);
+        if (s.mid.empty()) {
+            JsonView row(item);
+            for (const char *key : {"track", "songInfo", "song_info", "song"}) {
+                auto nested = row.str(key);
+                if (nested.empty()) continue;
+                s = parseSong(nested);
+                if (!s.mid.empty()) break;
+            }
+        }
+        if (s.mid.empty() || s.name.empty()) continue;
+        if (std::none_of(out.begin(), out.end(), [&](const Song &prev) { return prev.mid == s.mid; }))
+            out.push_back(std::move(s));
+    }
+    verbosef("for_you received=%zu parsed=%zu", tracks.size(), out.size());
+    if (out.empty()) error = tracks.empty() ? "暂时没有个性化推荐" : "无法解析推荐歌曲";
+    return !out.empty();
+}
+
 bool QQMusicApi::recommendedPlaylists(std::vector<Playlist> &out, std::string &error) {
     out.clear();
     error.clear();

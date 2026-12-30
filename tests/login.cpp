@@ -31,6 +31,8 @@ int main() {
     qqm::QQMusicApi api(http);
     std::string sig, error;
     std::vector<unsigned char> png;
+    std::vector<qqm::Song> radio;
+    assert(!api.forYou(radio, error) && error.find("登录") != std::string::npos);
     api.loadSession("partial.txt");
     assert(!api.loggedIn());
     auto start = [&] {
@@ -104,6 +106,16 @@ int main() {
             assert(api.songUrl(songs[0], qqm::Quality::High).ok());
             assert(api.dailyRecommend(songs, error, &playlists) && songs.empty());
             assert(playlists.size() == 1 && playlists[0].dissid == "501");
+            assert(api.forYou(radio, error) && radio.size() == 2 && error.empty());
+            assert(radio[0].mid == "test_first" && radio[0].media_mid == "test_file");
+            assert(radio[0].singer == "test_artist" && radio[0].duration_ms == 210000);
+            assert(radio[1].mid == "test_second" && radio[1].name == "test_title");
+            for (const auto *reason : {"40000", "2001", "900", "暂时没有", "未返回", "无法解析", "503"}) {
+                assert(!api.forYou(radio, error) && radio.empty());
+                assert(error.find(reason) != std::string::npos);
+                assert(error.find("test_") == std::string::npos);
+            }
+            std::cout << "For You login, metadata, duplicates, empty, malformed and error tests passed\n";
             assert(qqm::setVerboseLog(false) && !qqm::verboseEnabled());
             qqm::verbosef("disabled_after");
         }

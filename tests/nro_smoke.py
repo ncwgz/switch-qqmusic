@@ -381,6 +381,87 @@ class SwitchTest:
         print("PASS: continued playing without leaving search results")
         print("PASS: select second search result -> next -> wrap -> Y modes -> repeat -> manual next/previous")
 
+        if not any("QQMusicApi6forYou" in name for name in self.symbols):
+            return
+
+        def radio(*ids):
+            self.response = {"req_1": {"code": 0, "data": {"tracks": [
+                {"mid": f"song{i}", "name": f"Track {i}"} for i in ids]}}}
+
+        def shown():
+            return [self.read_string(p) for p in range(self.qword(ui+2968), self.qword(ui+2976), 216)]
+
+        playback = self.response
+        press(1 << 12)  # back to navigation
+        press(1 << 15)
+        press(1 << 15)  # guest: login / home / For You
+        before = self.request
+        press(1)
+        assert self.qword(ui+608) & 0xffffffff == 9 and self.request == before and not shown()
+        # Supply only synthetic user/session fields, as in the API tests.
+        self.string("123456", ui+784+112)
+        self.qword(ui+784+208, 123456)
+        self.string("test-session", ui+784+216)
+        press(1 << 12)
+        press(1 << 13)  # signed-in: home / For You
+        radio(10, 11, 11)
+        press(1)
+        assert self.request["req_1"]["method"] == "get_radio_track"
+        assert self.request["req_1"]["param"]["id"] == 99
+        self.call(poll, ui)
+        assert shown() == ["song10", "song11"]
+        press(1 << 15)
+        press(1)
+        assert self.cpu.mem_read(ui+352, 1) == b"\3"  # continuous radio
+        self.response = playback
+        play(11)
+        radio(11, 12, 13)
+        self.call(update, ui)
+        assert self.request["req_1"]["method"] == "get_radio_track"
+        self.call(poll, ui)
+        assert shown() == ["song12", "song13"]
+        self.response = playback
+        play(12)
+        press(2)  # return while playing
+        radio(13, 14)
+        press(8)  # manually request a fresh batch
+        self.call(poll, ui)
+        assert shown() == ["song14"]
+        self.response = playback
+        play(13)  # active snapshot still includes 13
+        play(14)  # use the refreshed batch without a second request
+        assert self.qword(ui+608) & 0xffffffff == 9
+        radio(14)
+        self.call(update, ui)
+        self.call(poll, ui)
+        assert shown() == ["song14"] and "没有新的推荐" in self.read_string(ui+3000)
+        self.call(update, ui)
+        assert self.cpu.mem_read(ui+672, 1) == b"\0"  # no retry loop
+        self.response = {"req_1": {"code": 40000}}
+        press(8)
+        self.call(poll, ui)
+        assert shown() == ["song14"] and "40000" in self.read_string(ui+3000)
+        radio(15)
+        press(8)
+        self.call(poll, ui)
+        assert shown() == ["song15"] and not self.read_string(ui+3000)
+        print("PASS: For You guest gating, personalized radio, batch rollover, deduplication, refresh, failure and retry")
+        press(1)  # select 15, then skip before its URL worker result is consumed
+        self.response = playback
+        self.call(update, ui)
+        assert self.request["req_1"]["param"]["songmid"] == ["song15"]
+        press(1 << 14)
+        self.pcm.clear()
+        self.call(poll, ui)
+        assert not self.pcm
+        radio(16)
+        self.call(update, ui)
+        self.call(poll, ui)
+        assert shown() == ["song16"]
+        self.response = playback
+        play(16)
+        print("PASS: skipping at the end of a batch discards the stale playback URL")
+
     def run(self):
         count = self.playlists([{"tid": i+100, "title": "Test"} for i in range(9)])
         print("Playlists (9 synthetic items plus local favorites):", count)

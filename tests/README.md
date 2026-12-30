@@ -14,6 +14,15 @@ The harness supplies memory, simulated HTTP responses, simplified file operation
 
 Run `python3 tests/login.py` with g++, libcurl development headers, OpenSSL and FFmpeg. This compiles the C++ sources for Linux and routes libcurl requests to a local TLS fixture. This test includes real worker threads, a temporary cache, synthetic login, a primary 404 followed by a working alternate, a missing alternate, and direct streaming. It checks that no cookies reach the simulated media hosts and that diagnostic output omits private test values.
 
+## For You and playback queue
+
+The host HTTPS fixture verifies the personalized radio request, session requirements, track metadata, duplicate handling, missing or malformed results, service error codes and diagnostic redaction. The ARM64 checks exercise guest and signed-in navigation, continuous recommendations, manual refresh while playing, retries and skipping a pending track. Test data is synthetic. Actual personalization and account eligibility require a device and a valid session.
+
+```sh
+g++ -std=c++17 -Isrc tests/queue.cpp -o /tmp/qqm-queue-test
+/tmp/qqm-queue-test
+```
+
 ## Audio queue
 
 ```sh

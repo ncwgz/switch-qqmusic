@@ -84,6 +84,7 @@ public:
     // ---------- 数据 ----------
     bool search(const std::string &keyword, int page, int page_size, std::vector<Song> &out,
                 std::string &error);
+    bool forYou(std::vector<Song> &out, std::string &error);
     bool recommendedPlaylists(std::vector<Playlist> &out, std::string &error);
     bool dailyRecommend(std::vector<Song> &out, std::string &error,
                         std::vector<Playlist> *playlists = nullptr);

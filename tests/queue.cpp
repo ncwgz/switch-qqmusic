@@ -51,5 +51,26 @@ int main() {
         q.cycleMode();
         assert(q.position() == 0);
     }
+    std::vector<Song> batch(2);
+    batch[0].mid = "a";
+    batch[1].mid = "b";
+    assert(q.select(batch, 0, true) && q.mode() == PlayMode::Radio && !q.needsBatch());
+    assert(q.contains("b") && !q.contains("c"));
+    q.advance(true);
+    assert(q.needsBatch() && q.current().mid == "b");
+    q.cycleMode();
+    assert(q.mode() == PlayMode::List && !q.needsBatch());
+    q.advance(true);
+    assert(q.current().mid == "a");
+    q.cycleMode();
+    assert(q.mode() == PlayMode::Shuffle && !q.needsBatch());
+    q.cycleMode();
+    q.advance(true);
+    assert(q.mode() == PlayMode::Single && q.current().mid == "a");
+    q.cycleMode();
+    assert(q.mode() == PlayMode::Radio);
+    assert(q.select({batch[1]}, 0, true) && q.needsBatch());
+    assert(q.select(batch, 0) && !q.fromForYou() && q.mode() == PlayMode::List);
+    std::cout << "PASS: For You batch boundaries and mode switching\n";
     std::cout << "PASS: 40-result snapshot, selected start, wrap, shuffle rounds, repeat one, manual controls, empty and single queues\n";
 }

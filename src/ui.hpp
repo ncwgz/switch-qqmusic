@@ -27,6 +27,7 @@ enum class Screen {
     Cache,
     Login,
     Settings,
+    ForYou,
 };
 
 constexpr int kScreenW = 1280;
@@ -52,6 +53,7 @@ enum TaskKind {
     kTaskQrCheck,
     kTaskLyric,
     kTaskSongUrl,
+    kTaskForYou,
 };
 
 struct Async {
@@ -110,6 +112,8 @@ private:
     void drawHome();
     void drawSearch();
     void drawResults();
+    void drawForYou();
+    void drawSongRows(const std::vector<Song> &songs, int cursor, int &scroll, int y0);
     void drawPlaylists();
     void drawPlaylistSongs();
     void drawNowPlaying();
@@ -131,6 +135,9 @@ private:
     void doLoadPlaylistSongs(const Playlist &pl);
     void startQueue(const std::vector<Song> &songs, size_t index, bool offline = false);
     void scheduleTrack();
+    void advanceQueue(bool natural);
+    void requestForYou();
+    void clearForYou();
     void trackFailed(const std::string &error);
     void updateQueue();
     int recommendationCount() const { return (int)(rec_playlists_.size() + recommend_.size()); }
@@ -142,7 +149,6 @@ private:
     void addCacheFromPlayer();
 
     int navCount() const;
-    std::string navLabel(int i) const;
 
     // ---- 数据 ----
     std::string keyword_;
@@ -215,6 +221,15 @@ private:
     TTF_Font *font_xl_ = nullptr;
     PadState pad_{};
     uint64_t last_repeat_tick_ = 0;
+
+    std::vector<Song> for_you_;
+    int for_you_cursor_ = 0;
+    int for_you_scroll_ = 0;
+    std::string for_you_error_;
+    bool for_you_pending_ = false;
+    bool for_you_ready_ = false;  // A fresh batch is available for the next radio transition.
+    bool waiting_for_batch_ = false;
+    bool login_for_you_ = false;
 };
 
 } // namespace qqm

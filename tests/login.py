@@ -99,6 +99,25 @@ class Fixture(BaseHTTPRequestHandler):
             if method == 'GetPlaylistByUin':
                 return self.respond(200, json.dumps({'req_1': {'code': 0, 'data': {'v_playlist': [
                     {'tid': str(100+i), 'dirId': 10+i, 'title': 'test_playlist', 'songNum': 2} for i in range(9)]}}}))
+            if method == 'get_radio_track':
+                assert request['module'] == 'music.radioProxy.MbTrackRadioSvr'
+                assert request['param'] == {'id': 99, 'num': 5, 'from': 0, 'scene': 0, 'song_ids': []}
+                assert payload['comm']['authst'] == 'test_music'
+                assert str(payload['comm']['qq']) == '987654321'
+                n = self.server.radio
+                self.server.radio += 1
+                if n == 7:
+                    return self.respond(503, 'test_failure')
+                if n == 1:
+                    return self.respond(200, '{"code":40000,"message":"test_top"}')
+                if n == 2:
+                    return self.respond(200, '{"req_1":{"code":2001,"msg":"test_private"}}')
+                first = dict(mid='test_first', title='test_name', interval=210,
+                             singer=[dict(name='test_artist')], file=dict(media_mid='test_file'))
+                second = dict(track=dict(songMid='test_second', songname='test_title'))
+                data = {0: {'tracks': [first, first, {}, second]}, 3: {'retcode': 900},
+                        4: {'tracks': []}, 5: {}, 6: {'tracks': [{'name': 'test_bad'}]}}[n]
+                return self.respond(200, json.dumps({'req_1': {'code': 0, 'data': data}}))
             if method == 'GetRecommendFeed':
                 assert request['module'] == 'music.playlist.PlaylistSquare'
                 assert request['param'] == {'From': 0, 'Size': 25}
@@ -190,6 +209,7 @@ def run():
         with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
             server.requests = []
             server.feed = False
+            server.radio = 0
             server.tone = subprocess.check_output([
                 'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=2',
                 '-ac', '2', '-b:a', '128k', '-f', 'mp3', 'pipe:1'])
@@ -201,6 +221,7 @@ def run():
                 assert b'test_' not in result.stdout and b'ptsigx=' not in result.stdout
                 print(result.stdout.decode(), result.stderr.decode())
                 result.check_returncode()
+                assert server.radio == 8
                 assert server.requests == ['example.invalid', 'backup.invalid', 'example.invalid', 'backup.invalid']
                 assert (logs.parent / 'cache/audio/fallback.mp3').read_bytes() == server.tone
                 assert (logs.parent / 'cache/audio/primary.mp3').read_bytes() == server.tone
@@ -212,6 +233,7 @@ def run():
                 for marker in ('vkey http=200 curl=0', 'vkey http=503', 'body=markup', 'req_1=missing',
                                'req_1=invalid', 'top=2001', 'item=104003', 'purl=empty', 'purl=relative',
                                'v_playlist=array count=9', 'playlist_songs received=0', 'req_2=40000',
+                               'for_you received=4 parsed=2', 'for_you tracks=missing', 'for_you http=503',
                                'recommend_playlists array=1 received=2 parsed=1', 'recommend shelves=1 parsed=1', 'primary_http=404 retry=alternate', 'search received=0'):
                     assert marker in trace, marker
                 print('Verbose log tests passed')
