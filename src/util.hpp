@@ -16,6 +16,9 @@ bool setVerboseLog(bool enabled);
 bool verboseEnabled();
 // Shareable diagnostics only. Never pass identifiers, URLs, headers, bodies or arbitrary messages.
 void verbosef(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// Playback probes enqueue records in RAM. Zero means capture disabled.
+double traceTime();
+void playbackTrace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void logf(const char *fmt, ...);
 
 // ---- 字符串 ----

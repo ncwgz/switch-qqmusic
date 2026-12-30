@@ -86,6 +86,10 @@ int HttpClient::progressCallback(void *ud, long long, long long dlnow, long long
 
 void HttpClient::onHeaderLine(const std::string &line) {
     std::string l = lowerCopy(line);
+    if (l.rfind("http/", 0) == 0) {
+        content_length_ = 0;  // A redirect's length does not describe the next body.
+        return;
+    }
     if (l.rfind("content-length:", 0) == 0) {
         long n = atol(line.c_str() + 15);
         if (n > 0) content_length_ = n;

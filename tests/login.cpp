@@ -1,11 +1,20 @@
 // Run with python3 tests/login.py. Every transfer goes to a local HTTPS fixture.
 #include "api.hpp"
 #include "player.hpp"
+#include "playback_trace.hpp"
 #include "util.hpp"
 #include <cassert>
 #include <cstdlib>
 #include <curl/curl.h>
 #include <iostream>
+
+// Delay one cache write to exercise diagnostics without changing production timing.
+static std::atomic<bool> slowWrite{false};
+extern "C" size_t __real_fwrite(const void *, size_t, size_t, FILE *);
+extern "C" size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
+    if (size == 1 && count >= 1024 && slowWrite.exchange(false)) svcSleepThread(30000000);
+    return __real_fwrite(data,size,count,file);
+}
 
 extern "C" CURLcode __real_curl_easy_perform(CURL *);
 extern "C" CURLcode __wrap_curl_easy_perform(CURL *curl) {
@@ -23,8 +32,10 @@ int main() {
     setbuf(stdout, nullptr);
     assert(!qqm::verboseEnabled());
     qqm::verbosef("disabled_before");
+    qqm::playbackTrace("disabled_before_probe");
     assert(qqm::setVerboseLog(true));
     qqm::verbosef("old_capture");
+    qqm::playbackTrace("old_capture_probe");
     assert(qqm::setVerboseLog(false));
     assert(qqm::setVerboseLog(true) && qqm::verboseEnabled());
     qqm::HttpClient http;
@@ -66,6 +77,7 @@ int main() {
                     svcSleepThread(5000000);
                 }
                 assert(complete == success);
+                assert(player.bufferedRatio() == (success ? 1.0 : 0.0));
                 assert(player.state() == (success ? qqm::PlayState::Finished : qqm::PlayState::Error));
                 if (!success) assert(player.error().find("404") != std::string::npos);
             };
@@ -75,7 +87,9 @@ int main() {
             playback.alternate.clear();
             play("missing", playback, false);
             playback.url = "https://backup.invalid/file?private=test_link";
+            slowWrite = true;
             play("primary", playback, true);
+            assert(!slowWrite);
             auto like = qqm::QQMusicApi::parseSong(R"({"songid":77,"songmid":"a","type":5})");
             assert(api.setLiked(like,true,error) && error.empty());
             assert(!api.setLiked(like,false,error) && !error.empty());
@@ -123,6 +137,7 @@ int main() {
                 assert(queued.size()>0 && player.playPrepared(song));
                 waitEnd();
                 assert(queued.empty());
+                assert(player.bufferedRatio()==1.0);
                 size_t expected = (blend ? 6 : 8)*48000;
                 assert(submittedFrames+1500>expected && submittedFrames<expected+1500);
             }
@@ -183,6 +198,9 @@ int main() {
                 assert(error.find("test_") == std::string::npos);
             }
             std::cout << "For You login, metadata, duplicates, empty, malformed and error tests passed\n";
+            qqm::PlaybackTrace probe{nullptr};
+            probe.output(1.,100,4,true);
+            probe.output(1.125,121,4,true);
             assert(qqm::setVerboseLog(false) && !qqm::verboseEnabled());
             qqm::verbosef("disabled_after");
         }

@@ -24,7 +24,8 @@ class HttpClient;
 // 全曲字节一直保留在内存里，所以回退 seek 不需要重新请求网络。
 class StreamSource {
 public:
-    StreamSource() = default;
+    // Optional player-owned progress in thousandths. The worker joins before destruction.
+    explicit StreamSource(std::atomic<uint16_t> *progress = nullptr) : progress_(progress) {}
     ~StreamSource();
 
     StreamSource(const StreamSource &) = delete;
@@ -67,6 +68,7 @@ private:
         return cancel_.load() || (ext_cancel_ && ext_cancel_->load());
     }
 
+    std::atomic<uint16_t> *progress_;
     HttpClient *http_ = nullptr;
     const std::atomic<bool> *ext_cancel_ = nullptr;
     std::string url_;
@@ -89,6 +91,11 @@ private:
     size_t stored_ = 0;          // 已存入 chunks_ 的字节数（== received_）
     std::string err_;
     FILE *part_ = nullptr;
+
+    // Download thread only. No extra lock on the data path.
+    double lastCallback_ = 0, lastReport_ = 0, maxWriteMs_ = 0, maxGapMs_ = 0;
+    size_t lastBytes_ = 0, writes_ = 0;
+    void reportDownload(double now, bool final);
 };
 
 } // namespace qqm

@@ -279,9 +279,12 @@ class SwitchTest:
         assert self.call("_ZN3qqm6Player4init", ui+1032, 0) == 1
         self.hook("_ZN3qqm10QQMusicApi5lyric", lambda: 0)
         pixels = set()
+        track = {}
 
         def rect():
             x, y, w, h = struct.unpack("<iiii", self.cpu.mem_read(self.x(1), 16))
+            if y <= 102 < y+h and self.ink in (38,96,31):
+                track.update((i,self.ink) for i in range(x,x+w))
             if self.ink == 12:
                 pixels.update((a, b) for a in range(x, x+w) for b in range(y, y+h))
             return 0
@@ -300,6 +303,15 @@ class SwitchTest:
         self.call("_ZN3qqm2Ui13drawPlayGlyph", ui, 100, 100, 1)
         assert (95, 100) in pixels and (104, 100) in pixels and (100, 100) not in pixels
         print("PASS: SDL rectangles form a symmetric right-pointing play triangle and separate pause bars")
+
+        # Sample the actual center scanline of both progress bars.
+        for height in (4,5):
+            for buffered, expected in ((0,38),(60,96),(100,96)):
+                track.clear()
+                self.call("_ZN3qqm2Ui12drawProgress", ui, 100, 100, 100, height, 25, buffered)
+                assert track[110] == 31 and track[140] == expected
+                assert track[180] == (96 if buffered == 100 else 38)
+        print("PASS: footer and player played, buffered and empty track colors")
 
         def pad():
             self.qword(self.x(0)+16, self.buttons)

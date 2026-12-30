@@ -42,3 +42,13 @@ g++ -std=c++17 -O2 -Isrc tests/effects.cpp -o /tmp/qqm-effects
 g++ -std=c++17 -Itests/mock -Isrc tests/listening.cpp src/cache.cpp src/util.cpp -o /tmp/qqm-listening
 (cd "$(mktemp -d)" && /tmp/qqm-listening)
 ```
+
+## Stream diagnostics
+
+The first read must complete during a simulated 1490 ms cache write. The
+second waits for the rest of that write and 90 ms of simulated network delay. No network access is used.
+
+```sh
+g++ -std=c++17 -pthread -Itests/mock -Isrc tests/stream_trace.cpp src/stream.cpp src/util.cpp -Wl,--wrap=fwrite -o /tmp/qqm-stream-trace
+(cd "$(mktemp -d)" && timeout 10 /tmp/qqm-stream-trace)
+```

@@ -111,6 +111,7 @@ private:
     void drawTopBar(const std::string &title);
     void drawFooterPlayer();
     void drawStatus();
+    void drawProgress(int x, int y, int width, int height, int played, int buffered);
     void drawPlayGlyph(int cx, int cy, bool playing);
 
     // ---- 屏幕 ----

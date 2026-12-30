@@ -3,6 +3,7 @@
 #include "cache.hpp"
 #include "effects.hpp"
 #include "stream.hpp"
+#include "playback_trace.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -138,6 +139,7 @@ void Player::stopThread() {
         threadClose(&thread_);
         thread_running_ = false;
     }
+    buffered_ = 0;
     cancel_ = false;
 }
 
@@ -248,7 +250,7 @@ void Player::threadMain(std::string url, bool is_file, Song song, const std::str
 
     bool fell_back = false;
     {
-        StreamSource src;
+        StreamSource src(&buffered_);
         if (src.start(&audio_http_, url, "https://y.qq.com/", part, &cancel_)) {
             bool ready = src.waitForBytes(16 * 1024, 10000);
             if (ready) {
@@ -314,6 +316,7 @@ void Player::threadMain(std::string url, bool is_file, Song song, const std::str
     }
     if (cancel_.load()) return;
 
+    buffered_ = 0;
     // ---- 2) 回退：整曲下载后解码（老路径，保证不比以前差）----
     // The streaming worker has joined, so the curl handle is idle here.
     if (fell_back && audio_http_.lastStatus() == 404) {
@@ -414,7 +417,10 @@ void Player::prepare(const Song &song, bool offline) {
 
 void Player::loaderEntry(void *arg) {
     auto *self = static_cast<Player *>(arg);
+    const double begin = traceTime();
+    playbackTrace("preload start limit_MiB=12");
     self->loadNext();
+    if (begin) playbackTrace("preload end ms=%.0f cancelled=%d",(nowSeconds()-begin)*1000,int(self->abort_load_.load()));
     self->loaded_ = true;
 }
 
@@ -436,7 +442,10 @@ void Player::loadNext() {
         if (!url.ok() || abort_load_) return;
         auto sink = [](const char *ptr, size_t len, void *arg) -> size_t {
             auto &data = *static_cast<std::vector<unsigned char> *>(arg);
-            if (data.size()+len > limit) return 0;
+            if (data.size()+len > limit) {
+                playbackTrace("preload limit reached bytes=%zu",data.size());
+                return 0;
+            }
             data.insert(data.end(),ptr,ptr+len);
             return len;
         };
@@ -457,6 +466,7 @@ void Player::loadNext() {
         p.head.insert(p.head.end(),out.begin(),out.begin()+produced*2);
     }
     if (p.head.empty()) return;
+    playbackTrace("preload decoded frames=%zu cached=%d",p.head.size()/2,int(p.cached));
     std::lock_guard<std::mutex> lock(mutex_);
     if (!abort_load_) ready_ = std::move(pending_);
 }
@@ -476,6 +486,7 @@ bool Player::playPrepared(const Song &song) {
 
 void Player::decodeAndPlay(Decoder *dec, const Song &song, const std::string &kind, StreamSource *src) {
     if (!audio_.ready()) { fail("音频设备未就绪"); return; }
+    if (!src) buffered_ = 1000;  // Local, fully downloaded or prepared track.
     src_rate_ = dec->sourceRate();
     dur_ms_ = dec->durationMs() > 0 ? dec->durationMs() : song.duration_ms;
     AudioInfo info{kind,dec->sourceRate(),dec->sourceChannels(),dec->bits(),dec->bitrate()/1000};
@@ -500,18 +511,31 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, const std::string &ki
     std::vector<float> mix(out.size());
     Effects effects;
     bool started = false;
+    PlaybackTrace probe{src};
+    playbackTrace("decode start codec=%s duration_ms=%lld rate=%d cached=%d prepared=%d received_B=%zu",
+                  kind.c_str(),(long long)dur_ms_.load(),dec->sourceRate(),int(info.cached),
+                  int(active_!=nullptr),src ? src->received() : 0);
     int64_t frames = active_ ? active_->used : 0;
     while (!cancel_) {
-        if (paused_) { svcSleepThread(10000000ULL); continue; }
+        if (paused_) {
+            if (probe.previous) playbackTrace("audio pause pos_ms=%lld",(long long)(frames/48));
+            probe.reset();
+            svcSleepThread(10000000ULL);
+            continue;
+        }
         if (src && !info.bytes && src->completed()) publish();
         int64_t seek = seek_request_.exchange(-1);
         if (seek >= 0 && dec->seekMs(seek)) {
             if (active_) active_->head.clear();
             resampler.reset();
             effects = {};
+            probe.reset();
+            playbackTrace("audio seek pos_ms=%lld",(long long)seek);
             frames = seek*48;
             pos_ms_ = seek;
         }
+        const double start = traceTime();
+        if (!start && probe.previous) probe.reset();
         size_t produced = 0;
         if (active_ && active_->used < active_->head.size()/2) {
             produced = std::min<size_t>(1024,active_->head.size()/2-active_->used);
@@ -525,6 +549,7 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, const std::string &ki
             }
             produced = resampler.process(pcm.data(),got,out.data(),8192);
         }
+        const double decoded = start ? nowSeconds() : 0;
         float gain = normalize ? info.gain : 1.f;
         SoundSettings sound;
         {
@@ -548,14 +573,33 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, const std::string &ki
                 }
             }
         }
+        const double mixed = start ? nowSeconds() : 0;
         effects.apply(mix.data(),out.data(),produced,sound,sleepGain.load());
+        if (start) {
+            probe.decode = std::max(probe.decode,decoded-start);
+            probe.mix = std::max(probe.mix,mixed-decoded);
+            probe.dsp = std::max(probe.dsp,nowSeconds()-mixed);
+        }
         for (size_t offset=0; offset<produced && !cancel_;) {
             size_t chunk = std::min<size_t>(1024,produced-offset);
-            if (!audio_.waitForBuffer(60)) continue;
+            const double before = start ? nowSeconds() : 0;
+            bool ready = audio_.waitForBuffer(60);
+            const double waited = start ? nowSeconds() : 0;
+            if (start) probe.wait = std::max(probe.wait,waited-before);
+            if (!ready) {
+                if (start && ++probe.retries==1)
+                    playbackTrace("audio wait_retry pos_ms=%lld ms=%.2f",(long long)(frames/48),(waited-before)*1000);
+                continue;
+            }
             if (!audio_.submit(out.data()+offset*2,chunk)) { fail("音频输出失败"); return; }
             offset += chunk;
             frames += chunk;
             pos_ms_ = frames/48;
+            if (start) {
+                const double sent = nowSeconds();
+                probe.submit = std::max(probe.submit,sent-waited);
+                probe.output(sent,frames/48,audio_.queuedBuffers(),sound.enabled);
+            }
             if (!started) {
                 started = true;
                 state_ = PlayState::Playing;
@@ -563,6 +607,7 @@ void Player::decodeAndPlay(Decoder *dec, const Song &song, const std::string &ki
             }
         }
     }
+    playbackTrace("decode end pos_ms=%lld cancelled=%d",(long long)(frames/48),int(cancel_.load()));
     bool chain;
     {
         std::lock_guard<std::mutex> lock(mutex_);

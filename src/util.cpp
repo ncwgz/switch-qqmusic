@@ -1,5 +1,7 @@
 #include "util.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -14,7 +16,56 @@ FILE *g_log_file = nullptr;
 FILE *g_verbose = nullptr;
 double g_verbose_start = 0;
 constexpr long kVerboseLimit = 512 * 1024;
+// Separate from the file mutex so an SD write cannot block a probe.
+std::atomic<bool> tracing{false};
+std::mutex traceMutex;
+std::string pending;
+unsigned dropped = 0;
+
+bool flushPlayback(bool stop) {
+    // Called under g_log_mutex. Never hold traceMutex during file I/O.
+    std::string batch;
+    unsigned lost;
+    {
+        std::lock_guard<std::mutex> lock(traceMutex);
+        if (stop) tracing = false;
+        batch.swap(pending);
+        lost = dropped;
+        dropped = 0;
+    }
+    if (batch.empty() && !lost) return true;
+    long pos = ftell(g_verbose);
+    if (pos < 0) return false;
+    size_t room = std::max(0L,kVerboseLimit-pos-512);
+    if (batch.size()>room) {
+        auto end = batch.rfind('\n',room);
+        batch.resize(end == std::string::npos ? 0 : end+1);
+        ++lost;
+    }
+    if (!batch.empty() && fwrite(batch.data(),1,batch.size(),g_verbose)!=batch.size()) return false;
+    return !lost || fprintf(g_verbose,"playback trace truncated (capture limit)\n")>=0;
+}
 } // namespace
+
+double traceTime() {
+    return tracing.load(std::memory_order_relaxed) ? nowSeconds() : 0;
+}
+
+void playbackTrace(const char *fmt, ...) {
+    if (!tracing.load(std::memory_order_relaxed)) return;
+    const double stamp = nowSeconds();
+    char line[512];
+    va_list ap;
+    va_start(ap,fmt);
+    vsnprintf(line,sizeof(line),fmt,ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lock(traceMutex);
+    if (!tracing || stamp<g_verbose_start) return;
+    char prefix[48];
+    snprintf(prefix,sizeof(prefix),"[+%.0f] ",(stamp-g_verbose_start)*1000);
+    if (pending.size()+sizeof(line)+sizeof(prefix)>kVerboseLimit) { ++dropped; return; }
+    pending.append(prefix).append(line).push_back('\n');
+}
 
 double nowSeconds() {
     using namespace std::chrono;
@@ -41,20 +92,23 @@ bool setVerboseLog(bool enabled) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
     if (enabled == (g_verbose != nullptr)) return true;
     if (!enabled) {
+        bool ok = flushPlayback(true);
         const int rc = fclose(g_verbose);
         g_verbose = nullptr;
-        return rc == 0;
+        return ok && rc == 0;
     }
     // A new capture contains no lines from the normal app log or previous runs.
     g_verbose = fopen("sdmc:/switch/qqmusic/logs/verbose.log", "wb");
     if (!g_verbose) return false;
+    std::lock_guard<std::mutex> capture(traceMutex);
     g_verbose_start = nowSeconds();
-    if (fprintf(g_verbose, "switch-qqmusic 0.7.0-dev | elapsed ms | diagnostic capture\n") < 0 ||
+    if (fprintf(g_verbose, "switch-qqmusic 0.7.0-dev | elapsed ms | diagnostic capture | playback-v1\n") < 0 ||
         fflush(g_verbose) != 0) {
         fclose(g_verbose);
         g_verbose = nullptr;
         return false;
     }
+    tracing = true;
     return true;
 }
 
@@ -66,12 +120,18 @@ void verbosef(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    const long pos = ftell(g_verbose);
+    const long pos = flushPlayback(false) ? ftell(g_verbose) : -1;
     if (pos < 0 || pos >= kVerboseLimit - 512) {
         fputs("capture stopped: size limit or storage error\n", g_verbose);
     } else if (fprintf(g_verbose, "[+%.0f] %s\n", (nowSeconds() - g_verbose_start) * 1000, line) >= 0 &&
                fflush(g_verbose) == 0) {
         return;
+    }
+    {
+        std::lock_guard<std::mutex> capture(traceMutex);
+        tracing = false;
+        pending.clear();
+        dropped = 0;
     }
     fclose(g_verbose);
     g_verbose = nullptr;

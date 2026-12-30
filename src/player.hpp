@@ -56,6 +56,7 @@ public:
     std::string lastErrorText() const;
 
     double position() const;
+    double bufferedRatio() const { return buffered_.load()/1000.; }
     double duration() const;
     Song currentSong() const;
     bool currentIsCached() const;
@@ -110,6 +111,7 @@ private:
     std::atomic<PlayState> state_{PlayState::Idle};
     std::atomic<bool> paused_{false};
     std::atomic<bool> finished_{false};
+    std::atomic<uint16_t> buffered_{0};
     std::atomic<int64_t> seek_request_{-1};
 
     // 由播放线程维护，GUI 只读

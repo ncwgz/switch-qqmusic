@@ -44,6 +44,8 @@ public:
                         const std::string &referer = "");
 
     long lastStatus() const;
+    // Only read on the transfer thread, inside the body callback.
+    long responseLength() const { return content_length_; }
 
     // 大文件下载（音频整曲），可取消
     bool download(const std::string &url, std::vector<unsigned char> &out,

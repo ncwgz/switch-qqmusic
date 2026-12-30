@@ -79,19 +79,49 @@ void StreamSource::run() {
     if (total > 0) total_ = total;
 
     if (part_) {
-        fclose(part_);
+        const double begin = traceTime();
+        int rc = fclose(part_);
         part_ = nullptr;
+        if (begin) playbackTrace("cache_close ms=%.2f rc=%d",(nowSeconds()-begin)*1000,rc);
     }
+    reportDownload(traceTime(),true);
     if (!ok && !cancel_.load()) setError("网络中断");
     completed_ = ok && !cancel_.load();
+    if (progress_ && completed_) *progress_ = 1000;
     eof_ = true;
     done_ = true;
     logf("[stream] 结束 ok=%d 收到 %zu 字节%s%s", (int)ok, received_.load(),
          total_.load() ? " / " : "", total_.load() ? std::to_string(total_.load()).c_str() : "");
 }
 
+void StreamSource::reportDownload(double now, bool final) {
+    if (!now) return;
+    size_t bytes = received();
+    if (!lastReport_) { lastReport_ = now; lastBytes_ = bytes; }
+    double elapsed = now-lastReport_;
+    if (elapsed<1 && !final) return;
+    playbackTrace("rx final=%d received_B=%zu window_ms=%.0f KiB_s=%.1f callback_gap_max_ms=%.2f writes=%zu fwrite_max_ms=%.2f",
+                  int(final),bytes,elapsed*1000,elapsed>0 ? (bytes-lastBytes_)/1024./elapsed : 0.,
+                  maxGapMs_,writes_,maxWriteMs_);
+    lastReport_ = now;
+    lastBytes_ = bytes;
+    writes_ = 0;
+    maxGapMs_ = maxWriteMs_ = 0;
+}
+
 size_t StreamSource::onData(const char *data, size_t bytes) {
     if (cancelled()) return 0;   // 让 curl 中止
+    const double entered = traceTime();
+    double writeStart = 0, writeMs = 0;
+    size_t written = bytes;
+    if (entered) {
+        if (lastCallback_) maxGapMs_ = std::max(maxGapMs_,1000*(entered-lastCallback_));
+        lastCallback_ = entered;
+        if (!lastReport_) { lastReport_ = entered; lastBytes_ = received(); }
+    } else {
+        lastCallback_ = lastReport_ = maxGapMs_ = maxWriteMs_ = 0;
+        writes_ = 0;
+    }
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -112,9 +142,27 @@ size_t StreamSource::onData(const char *data, size_t bytes) {
             stored_ += n;
         }
         received_ = stored_;
-        if (part_) {
-            fwrite(data, 1, bytes, part_);
+    }
+    // The UI never needs a stream pointer or the decoder lock. Keep 100% for success.
+    if (progress_ && http_->responseLength()>0) {
+        uint64_t scaled = uint64_t(received())*1000 / http_->responseLength();
+        *progress_ = std::min<uint64_t>(999,scaled);
+    }
+    // Only the download worker writes part_. Publish the in-memory bytes
+    // before SD I/O so the decoder can read them while fwrite is blocked.
+    if (part_) {
+        if (entered) writeStart = nowSeconds();
+        written = fwrite(data, 1, bytes, part_);
+        if (entered) writeMs = (nowSeconds()-writeStart)*1000;
+    }
+    if (entered) {
+        if (writeStart) {
+            ++writes_;
+            maxWriteMs_ = std::max(maxWriteMs_,writeMs);
+            if (writeMs>=20 || written!=bytes)
+                playbackTrace("cache_write ms=%.2f bytes=%zu written=%zu",writeMs,bytes,written);
         }
+        reportDownload(nowSeconds(),false);
     }
     return bytes;
 }
@@ -156,10 +204,26 @@ size_t StreamSource::peek(unsigned char *out, size_t n) {
 size_t StreamSource::read(void *out, size_t bytes) {
     if (bytes == 0) return 0;
     constexpr int kReadTimeoutMs = 20000;
+    // Destruction follows unlock on every return path, including cancellation.
+    struct ReadProbe {
+        double start;
+        size_t request;
+        double locks = 0;
+        int sleeps = 0;
+        ~ReadProbe() {
+            if (!start) return;
+            double ms = (nowSeconds()-start)*1000;
+            if (ms>=10)
+                playbackTrace("stream_read ms=%.2f lock_ms=%.2f data_polls=%d request_B=%zu",
+                              ms,locks*1000,sleeps,request);
+        }
+    } probe{traceTime(),bytes};
 
     for (;;) {
         {
+            const double before = probe.start ? nowSeconds() : 0;
             std::lock_guard<std::mutex> lk(mu_);
+            if (before) probe.locks += nowSeconds()-before;
             size_t pos = read_pos_.load();
             if (stored_ > pos) {
                 size_t avail = stored_ - pos;
@@ -181,8 +245,11 @@ size_t StreamSource::read(void *out, size_t bytes) {
         while (waited < kReadTimeoutMs) {
             svcSleepThread(5000000ULL);
             waited += 5;
+            ++probe.sleeps;
             if (cancelled()) return 0;
+            const double before = probe.start ? nowSeconds() : 0;
             std::lock_guard<std::mutex> lk(mu_);
+            if (before) probe.locks += nowSeconds()-before;
             if (stored_ > read_pos_.load() || eof_.load() || !err_.empty()) break;
         }
         if (waited >= kReadTimeoutMs) {

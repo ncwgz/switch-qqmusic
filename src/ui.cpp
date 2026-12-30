@@ -1378,6 +1378,14 @@ void Ui::drawStatus() {
     textClip(x + pad, y + 11, bw - pad * 2, status_, kText, font_s_);
 }
 
+void Ui::drawProgress(int x, int y, int width, int height, int played, int buffered) {
+    const int radius = (height+1)/2;
+    fillRoundRect(x,y,width,height,radius,kPanelHi);
+    if (buffered > played) fillRoundRect(x,y,buffered,height,radius,kDim);
+    fillRoundRect(x,y,played,height,radius,kAccent);
+    fillCircle(x+played,y+height/2,height+1,kAccent);
+}
+
 void Ui::drawFooterPlayer() {
     int top = kScreenH - kFooterH;
     fillRect(kNavW, top, kScreenW - kNavW, kFooterH, kPanel);
@@ -1402,14 +1410,10 @@ void Ui::drawFooterPlayer() {
     int bar_x = kNavW + 420;
     int bar_w = 366;
     int bar_y = top + 46;
-    fillRoundRect(bar_x, bar_y, bar_w, 4, 2, kPanelHi);
     double pos = player_.position(), dur = player_.duration();
-    double ratio = dur > 0 ? pos / dur : 0.0;
-    if (ratio < 0) ratio = 0;
-    if (ratio > 1) ratio = 1;
-    fillRoundRect(bar_x, bar_y, (int)(bar_w * ratio), 4, 2, kAccent);
-    fillCircle(bar_x + (int)(bar_w * ratio), bar_y + 2, 5, kAccent);
-
+    const double ratio = dur > 0 ? std::clamp(pos/dur,0.,1.) : 0.;
+    drawProgress(bar_x,bar_y,bar_w,4,int(bar_w*ratio),
+                 has ? int(bar_w*player_.bufferedRatio()) : 0);
     text(bar_x, top + 18, formatMs((int64_t)(pos * 1000)), kDim, font_xs_);
     text(bar_x + bar_w - textW(formatMs((int64_t)(dur * 1000)), font_xs_), top + 18,
          formatMs((int64_t)(dur * 1000)), kDim, font_xs_);
@@ -1896,12 +1900,9 @@ void Ui::drawNowPlaying() {
     int bar_y = cy + cover + 146;
     double pos = queue_active_ ? player_.position() : listening_.resume/1000.;
     double dur = queue_active_ ? player_.duration() : s.duration_ms / 1000.0;
-    double ratio = dur > 0 ? pos / dur : 0.0;
-    if (ratio < 0) ratio = 0;
-    if (ratio > 1) ratio = 1;
-    fillRoundRect(bar_x, bar_y, bar_w, 5, 3, kPanelHi);
-    fillRoundRect(bar_x, bar_y, (int)(bar_w * ratio), 5, 3, kAccent);
-    fillCircle(bar_x + (int)(bar_w * ratio), bar_y + 2, 6, kAccent);
+    const double ratio = dur > 0 ? std::clamp(pos/dur,0.,1.) : 0.;
+    drawProgress(bar_x,bar_y,bar_w,5,int(bar_w*ratio),
+                 queue_active_ ? int(bar_w*player_.bufferedRatio()) : 0);
     text(bar_x, bar_y + 14, formatMs((int64_t)(pos * 1000)), kDim, font_xs_);
     text(bar_x + bar_w - textW(formatMs((int64_t)(dur * 1000)), font_xs_), bar_y + 14,
          formatMs((int64_t)(dur * 1000)), kDim, font_xs_);

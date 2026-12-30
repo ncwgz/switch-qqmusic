@@ -206,7 +206,7 @@ def run():
         flags = shlex.split(os.environ.get('FFMPEG_FLAGS', '-lavformat -lavcodec -lswresample -lavutil'))
         subprocess.run(['g++', '-std=c++17', '-Isrc', 'tests/login.cpp', 'src/api.cpp',
                         '-Itests/mock', '-Ithird_party', '-pthread', 'src/player.cpp', 'src/stream.cpp',
-                        'src/decoder.cpp', 'src/aac.cpp', 'src/audio_out.cpp', 'src/cache.cpp', 'src/util.cpp', 'src/http.cpp', '-Wl,--wrap=curl_easy_perform',
+                        'src/decoder.cpp', 'src/aac.cpp', 'src/audio_out.cpp', 'src/cache.cpp', 'src/util.cpp', 'src/http.cpp', '-Wl,--wrap=curl_easy_perform', '-Wl,--wrap=fwrite',
                         '-lcurl', *flags, '-o', binary], cwd=root, check=True)
         (work / 'romfs:').mkdir()
         logs = work / 'sdmc:/switch/qqmusic/logs'
@@ -251,7 +251,10 @@ def run():
                 for marker in ('test_', 'old_capture', 'disabled_', '987654321', 'https://', 'ptsigx',
                                'p_skey', 'qm_keyst', 'musickey', 'Cookie:', 'authst'):
                     assert marker not in trace, marker
-                for marker in ('vkey http=200 curl=0', 'vkey http=503', 'body=markup', 'req_1=missing',
+                for marker in ('playback-v1', 'rx final=1', 'cache_write ms=', 'fwrite_max_ms=',
+                               'decode start codec=flac', 'audio event=sample', 'min_ahead_B=',
+                               'preload start', 'preload decoded', 'audio event=gap pos_ms=121',
+                               'gap_max_ms=125.00', 'dsp_max_ms=', 'vkey http=200 curl=0', 'vkey http=503', 'body=markup', 'req_1=missing',
                                'req_1=invalid', 'top=2001', 'item=104003', 'purl=empty', 'purl=relative',
                                'v_playlist=array count=9', 'playlist_songs received=0', 'req_2=40000',
                                'for_you received=4 parsed=2', 'for_you tracks=missing', 'for_you http=503',
