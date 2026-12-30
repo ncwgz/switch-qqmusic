@@ -59,8 +59,13 @@ int main() {
                 qqm::Song fixture;
                 fixture.mid = mid;
                 player.playUrl(src, fixture);
-                for (int tick = 0; tick < 500 && !player.hasError() &&
-                        player.state() != qqm::PlayState::Finished; ++tick) svcSleepThread(5000000);
+                // Match Ui::updateQueue: Finished precedes the stream cache rename.
+                bool complete = false;
+                for (int tick = 0; tick < 500 && !player.hasError(); ++tick) {
+                    if (player.finished()) { complete = true; break; }
+                    svcSleepThread(5000000);
+                }
+                assert(complete == success);
                 assert(player.state() == (success ? qqm::PlayState::Finished : qqm::PlayState::Error));
                 if (!success) assert(player.error().find("404") != std::string::npos);
             };
