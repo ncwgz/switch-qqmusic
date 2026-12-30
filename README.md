@@ -11,6 +11,8 @@
 
 不做 K 歌、评论、MV、社交。
 
+[查看 v0.6.0 功能清单](ROADMAP.md)
+
 ---
 
 ## 一、编译（不需要本机装 devkitPro）
@@ -43,7 +45,11 @@ make -j$(nproc)
    ```
    SD:/switch/qqmusic/switch-qqmusic.nro
    ```
-3. 插卡回机器，进大气层 → 相册（hbmenu）→ 找到 **QQ音乐** → A 启动
+3. 在大气层中选择下列一种方式打开 hbmenu，选中 **QQ音乐** 后按 A 启动。
+   - **应用模式**。按住 **R 肩键**，从 HOME 菜单启动一款自己已安装且能正常运行的游戏。如果出现用户选择画面，继续按住 R，直到看到 hbmenu 再松开。确认右上角没有红色的 `Applet Mode` 提示。
+   - **小程序模式**。按默认配置打开相册即可进入 hbmenu。
+
+以上按键基于 [Atmosphère 默认配置](https://github.com/Atmosphere-NX/Atmosphere/blob/master/config_templates/override_config.ini)。若配置过快捷键，请以 SD 卡上 `atmosphere/config/override_config.ini` 的 `override_any_app_key` 为准。当前安装包只包含 NRO，不会在 HOME 菜单生成独立图标。
 
 程序首次运行会自己创建：
 
